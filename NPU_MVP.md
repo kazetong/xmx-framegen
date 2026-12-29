@@ -147,7 +147,7 @@ NPU 初始化成功后若桥接 buffer 分配/映射失败 → Shutdown NPU 回�
 
 ### 构建
 ```powershell
-$env:TMP=$env:TEMP='C:\Users\xiaozheng\Documents\deepseek-harness\default-workspace\tmp\gcc-tmp'
+$env:TMP=$env:TEMP='C:\Users\user\Documents\deepseek-harness\default-workspace\tmp\gcc-tmp'
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File xmx-framegen-npu\build-mingw.ps1
 # → xmx-framegen-npu\xmx_framegen.exe（~1.35 MB）+ build\shaders_gen.h（12 个 shader）
 ```
@@ -264,7 +264,7 @@ py310\python\python.exe tools\gpu_bench.py --project xmx-framegen-npu --label np
 ## 6. 复现命令速查
 
 ```powershell
-cd C:\Users\xiaozheng\Documents\deepseek-harness\default-workspace
+cd C:\Users\user\Documents\deepseek-harness\default-workspace
 $env:TMP=$env:TEMP="$PWD\tmp\gcc-tmp"
 
 # 1) NPU 构建（主 exe）+ 自测工具

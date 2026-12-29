@@ -174,7 +174,7 @@
 
 ## 7. 文件 / 复算
 
-所有路径相对 `C:\Users\xiaozheng\Documents\deepseek-harness\default-workspace\tmp\penalty-timeline\`。
+所有路径相对 `C:\Users\user\Documents\deepseek-harness\default-workspace\tmp\penalty-timeline\`。
 
 | 文件 | 内容 |
 |---|---|

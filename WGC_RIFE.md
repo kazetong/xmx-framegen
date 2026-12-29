@@ -30,18 +30,18 @@ capture=wgc diag=0 bench=0 present=fifo lag=1 auto=1）。实测 13:39–13:48�
 xmx-framegen-gpu\xmx_framegen.exe S-1-4-193994801-930415045:(I)(W,D,DC)
                                   NT AUTHORITY\SYSTEM:(I)(F)
                                   BUILTIN\Administrators:(I)(F)
-                                  MSI\xiaozheng:(I)(F)
+                                  MSI\user:(I)(F)
                                   Mandatory Label\Low Mandatory Level:(I)(NW)
 ```
 
-`icacls C:\Users\xiaozheng\Documents\deepseek-harness\default-workspace`：
+`icacls C:\Users\user\Documents\deepseek-harness\default-workspace`：
 
 ```
 Everyone:(CI)(DENY)(DC)
 S-1-4-193994801-930415045:(OI)(CI)(W,D,DC)
 NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
 BUILTIN\Administrators:(I)(OI)(CI)(F)
-MSI\xiaozheng:(I)(OI)(CI)(F)
+MSI\user:(I)(OI)(CI)(F)
 Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)
 ```
 

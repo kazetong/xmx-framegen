@@ -250,7 +250,7 @@ env（默认值 = 若开 `XMX_HUD_WHITE=1` 时生效的「推荐阈值」）：
 ## 8. 复现
 
 ```powershell
-cd C:\Users\xiaozheng\Documents\deepseek-harness\default-workspace
+cd C:\Users\user\Documents\deepseek-harness\default-workspace
 # baseline 复刻校验 + 现成 qres（3 case）
 py310\python\python.exe xmx-framegen-frayhud\tools\frayxel_hud_sim.py --qres --out tmp\frayxel-hud\sim_qres.json
 # 自造探针 / 风险集（需要 IFRNet + torch CPU，各 ~1s/case）

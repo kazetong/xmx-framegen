@@ -165,7 +165,7 @@ DDA 路径不调用 `SetSlotPrevTexture` → 仍走旧 prevcopy；`XMX_PREV_DIRE
 # 1) 构建
 cd xmx-framegen-work; powershell -ExecutionPolicy Bypass -File .\build-mingw.ps1
 # 2) A/B（自动取锁/装 exe/改 config/采样 GPU/恢复/重启 idle）
-py = C:\Users\xiaozheng\AppData\Local\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\python\python.exe
+py = C:\Users\user\AppData\Local\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\python\python.exe
 & $py tmp\gpuwork\ab.py --exe xmx-framegen-work\xmx_framegen.exe --seconds 24 --label B
 & $py tmp\gpuwork\ab.py --exe xmx-framegen-work\xmx_framegen.exe --seconds 24 --label C --env XMX_PREV_DIRECT=0
 # 3) 池化统计
