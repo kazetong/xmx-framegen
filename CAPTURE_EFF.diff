@@ -1,0 +1,433 @@
+--- a/src/wgc_capture.h
++++ b/src/wgc_capture.h
+@@ -59,10 +59,24 @@
+       if (frame_[i]) ++c;
+     return c;
+   }
++  // [cap-eff] 事件驱动 WGC：FrameArrived 回调只 SetEvent；主循环 MsgWait 等它（XMX_WGC_EVENT=0 关闭）。
++  HANDLE frame_event() const { return frame_event_; }
++  // [cap-eff] 采集侧逐段计时（窗口内累计；take_prof 取走并清零；signals = FrameArrived 次数）
++  struct Prof {
++    uint64_t calls = 0, polls = 0, wait_calls = 0, wait_blocked = 0, signals = 0;
++    uint64_t qsignals = 0;
++    double try_ms = 0, drain_ms = 0, surf_ms = 0, desc_ms = 0, lookup_ms = 0, signal_ms = 0;
++    double wait_ms = 0, wait_block_ms = 0;
++  };
++  void take_prof(Prof* out);
+ 
+  private:
+   // 读帧的 SystemRelativeTime(100ns) 并更新源帧间隔 EMA；返回该时间戳（无则 0）
+   INT64 UpdateSourceTime(void* frame);
++  bool InstallFrameEvent();
++  void UninstallFrameEvent();
++  // [cap-eff] 延时/批量 Signal：所有未赋 fence 的持有帧一起拿到新值（≤1 次 Signal / N 帧）
++  void SignalFenceAll();
+ 
+   void* item_ = nullptr;     // IGraphicsCaptureItem*
+   void* pool_ = nullptr;     // IDirect3D11CaptureFramePool*
+@@ -102,4 +116,12 @@
+   uint64_t drain_polls_ = 0;
+   uint32_t drain_max_dropped_ = 0;
+   uint64_t drain_capped_ = 0;
++  // [cap-eff]
++  void* frame_handler_ = nullptr;    // FrameArrivedHandler*
++  void* frame_token_ = nullptr;      // EventRegistrationToken.Value
++  HANDLE frame_event_ = nullptr;     // 自动复位；FrameArrived → SetEvent
++  uint64_t sig_seen_ = 0;
++  int fence_batch_ = 1;              // XMX_WGC_FENCE_BATCH：每 N 次成功 Grab 才 Signal 一次（默认 1=旧）
++  int fence_unsignaled_ = 0;
++  Prof prof_;
+ };
+--- a/src/wgc_capture.cpp
++++ b/src/wgc_capture.cpp
+@@ -106,6 +106,16 @@
+     0xA9B3D012, 0x3DF2, 0x4EE3, {0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1}};
+ const GUID kIID_IClosable = {
+     0x30D5A829, 0x7FA4, 0x4026, {0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x84, 0x4B, 0x26}};
++// [cap-eff] ITypedEventHandler<Direct3D11CaptureFramePool*, IInspectable*>（Windows.Graphics.capture.h）
++const GUID kIID_ITypedEventHandler_FramePool_IInspectable = {
++    0x51A947F7, 0x79CF, 0x5A3E, {0xA3, 0xA5, 0x12, 0x89, 0xCF, 0xA6, 0xDF, 0xE8}};
++const GUID kIID_Unknown = {
++    0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
++const GUID kIID_Inspectable = {
++    0xAF86E2E0, 0xB12D, 0x4C6A, {0x9C, 0x5A, 0xD7, 0xAA, 0x65, 0x10, 0x1E, 0x90}};
++// add_FrameArrived 要求 handler 是 agile 的（否则 RO_E_MUST_BE_AGILE 0x8000001C）。
++const GUID kIID_AgileObject = {
++    0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
+ 
+ constexpr INT32 kB8G8R8A8UIntNormalized = 87;
+ 
+@@ -198,7 +208,135 @@
+ 
+ }  // namespace
+ 
++// [cap-eff] FrameArrived 的最小 WinRT delegate：ITypedEventHandler<Direct3D11CaptureFramePool*, IInspectable*>。
++// 只 SetEvent（自动复位）→ 真正的 TryGetNextFrame 仍在主线程做（不在回调线程里碰帧池）。
++// 注意（实测踩坑）：
++//  1) 不能写成 C++ 多态类去继承 IInspectable —— MinGW GCC 普通类的 vtable 前面有
++//     offset-to-top + RTTI 两项（Itanium ABI），与 COM 的纯函数表错位。
++//  2) **delegate 的 ABI vtable 只有 4 项**（QueryInterface, AddRef, Release, Invoke；
++//     见 windows.graphics.capture.h 里 __FITypedEventHandler...Vtbl）—— 不是 IInspectable 的
++//     6 项 + Invoke！按 IInspectable 布局写，runtime 调 Invoke 会落到第 4 槽（我们误写的
++//     GetIids）→ 把 sender（frame pool）首字写 0 → 下一次 TryGetNextFrame 0xC0000005。
++// 所以像项目里其它手写 ABI 接口一样：手写 vtable 结构 + 首成员 vptr。
++struct FrameArrivedHandler;
++struct FrameArrivedHandlerVtbl {
++  HRESULT(STDMETHODCALLTYPE* QueryInterface)(FrameArrivedHandler* self, REFIID riid, void** out);
++  ULONG(STDMETHODCALLTYPE* AddRef)(FrameArrivedHandler* self);
++  ULONG(STDMETHODCALLTYPE* Release)(FrameArrivedHandler* self);
++  HRESULT(STDMETHODCALLTYPE* Invoke)(FrameArrivedHandler* self, IUnknown* sender, IUnknown* args);
++};
++
++struct FrameArrivedHandler {
++  const FrameArrivedHandlerVtbl* vtbl;
++  LONG ref;
++  HANDLE event;
++  volatile LONG signals;
++};
++
++static HRESULT STDMETHODCALLTYPE Fah_QueryInterface(FrameArrivedHandler* self, REFIID riid,
++                                                    void** out) {
++  if (!out) return E_POINTER;
++  if (IsEqualIID(riid, kIID_Unknown) || IsEqualIID(riid, kIID_AgileObject) ||
++      IsEqualIID(riid, kIID_ITypedEventHandler_FramePool_IInspectable)) {
++    *out = static_cast<void*>(self);  // IInspectable 的子对象偏移 0（vptr 在首成员）
++    InterlockedIncrement(&self->ref);
++    return S_OK;
++  }
++  *out = nullptr;
++  return E_NOINTERFACE;
++}
++static ULONG STDMETHODCALLTYPE Fah_AddRef(FrameArrivedHandler* self) {
++  return (ULONG)InterlockedIncrement(&self->ref);
++}
++static ULONG STDMETHODCALLTYPE Fah_Release(FrameArrivedHandler* self) {
++  const LONG r = InterlockedDecrement(&self->ref);
++  if (r == 0) delete self;
++  return (ULONG)r;
++}
++static HRESULT STDMETHODCALLTYPE Fah_Invoke(FrameArrivedHandler* self, IUnknown*, IUnknown*) {
++  InterlockedIncrement(&self->signals);
++  SetEvent(self->event);
++  return S_OK;
++}
++static const FrameArrivedHandlerVtbl kFahVtbl = {
++    Fah_QueryInterface, Fah_AddRef, Fah_Release, Fah_Invoke};
++
+ WgcCapture::~WgcCapture() { Shutdown(); }
++
++void WgcCapture::take_prof(Prof* out) {
++  if (!out) return;
++  *out = prof_;
++  if (frame_handler_) {
++    const uint64_t total =
++        (uint64_t)(ULONG)InterlockedCompareExchange(
++            &static_cast<FrameArrivedHandler*>(frame_handler_)->signals, 0, 0);
++    out->signals = total - sig_seen_;
++    sig_seen_ = total;
++  }
++  prof_ = Prof{};
++}
++
++bool WgcCapture::InstallFrameEvent() {
++  static const bool on = EnvFlag("XMX_WGC_EVENT", true);
++  if (!on || !pool_) return false;
++  if (frame_event_) return true;
++  auto* h = new FrameArrivedHandler{&kFahVtbl, 1, nullptr, 0};
++  h->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
++  if (!h->event) {
++    delete h;
++    return false;
++  }
++  INT64 token = 0;
++  auto* pool = static_cast<IDirect3D11CaptureFramePool*>(pool_);
++  const HRESULT hr = pool->add_FrameArrived(reinterpret_cast<IUnknown*>(h), &token);
++  if (FAILED(hr)) {
++    Logf("[wgc-event] add_FrameArrived 0x%08X → 回退 Sleep(1) 轮询", (unsigned)hr);
++    CloseHandle(h->event);
++    delete h;
++    return false;
++  }
++  frame_handler_ = h;
++  frame_token_ = reinterpret_cast<void*>(token);
++  frame_event_ = h->event;
++  Logf("[wgc-event] FrameArrived 已订阅（只 SetEvent，主线程 TryGetNextFrame）");
++  return true;
++}
++
++void WgcCapture::UninstallFrameEvent() {
++  if (frame_handler_ && pool_) {
++    if (frame_token_) {
++      static_cast<IDirect3D11CaptureFramePool*>(pool_)->remove_FrameArrived(frame_token_);
++      frame_token_ = nullptr;
++    }
++    Fah_Release(static_cast<FrameArrivedHandler*>(frame_handler_));
++    frame_handler_ = nullptr;
++  }
++  if (frame_event_) {
++    CloseHandle(frame_event_);
++    frame_event_ = nullptr;
++  }
++}
++
++// [cap-eff] 批量/延时 D3D12 fence Signal。
++// 每抓一帧 q->Signal 实测 ~2.07 ms/对（占 grab 2.19 的 95%！）——是本次最大采集开销。
++// D3D12 同一队列上的 Signal 覆盖「之前所有已提交工作」→ 一次 Signal 可以给所有还没赋值的持有帧
++// 共用同一个 fence 值（都在 Signal 之前抓的，WGC 的写入必然排在 Signal 前面）。
++// 因此每 N 次成功 Grab 才 Signal 一次（XMX_WGC_FENCE_BATCH，默认 1=旧行为）；
++// 若 WaitTexture 遇到还没赋值的帧 → 立刻补一次 Signal（兜底，保证正确性）。
++void WgcCapture::SignalFenceAll() {
++  if (!queue_ || !fence_) return;
++  auto* q = static_cast<ID3D12CommandQueue*>(queue_);
++  auto* f = static_cast<ID3D12Fence*>(fence_);
++  ++fence_val_;
++  const double tsig0 = NowSeconds();
++  q->Signal(f, fence_val_);
++  prof_.signal_ms += NowSeconds() - tsig0;
++  ++prof_.qsignals;
++  for (int i = 0; i < tex_count_; ++i) {
++    if (frame_[i] && frame_fence_[i] == 0) frame_fence_[i] = fence_val_;
++  }
++  fence_unsignaled_ = 0;
++}
+ 
+ INT64 WgcCapture::UpdateSourceTime(void* frame_ptr) {
+   auto* frame = static_cast<IDirect3D11CaptureFrame*>(frame_ptr);
+@@ -217,6 +355,7 @@
+ }
+ 
+ void WgcCapture::Shutdown() {
++  UninstallFrameEvent();
+   for (int i = 0; i < kMaxTex; ++i) {
+     if (frame_[i]) {
+       auto* fr = static_cast<IDirect3D11CaptureFrame*>(frame_[i]);
+@@ -263,6 +402,10 @@
+   drain_polls_ = 0;
+   drain_max_dropped_ = 0;
+   drain_capped_ = 0;
++  // [cap-eff] 清空逐段计时（池已换新）
++  sig_seen_ = 0;
++  fence_unsignaled_ = 0;
++  prof_ = Prof{};
+ }
+ 
+ bool WgcCapture::Init(ID3D11Device* device, HWND target, int buffers) {
+@@ -406,6 +549,7 @@
+     return false;
+   }
+   Logf("[wgc] 已开始捕获 %ux%u hwnd=%p", width_, height_, (void*)target);
++  InstallFrameEvent();
+   return true;
+ }
+ 
+@@ -553,6 +697,9 @@
+   }
+   pool_ = pool;
+   Logf("[wgc-zc] 有界 drain: 单次最多丢 %d 帧（XMX_WGC_DRAIN=0 关闭）", DrainMaxExtra());
++  fence_batch_ = EnvInt("XMX_WGC_FENCE_BATCH", 3);
++  if (fence_batch_ < 1) fence_batch_ = 1;
++  Logf("[wgc-zc] fence 批量 Signal: 每 %d 次成功 Grab 一次（XMX_WGC_FENCE_BATCH，默认 3；1=旧）", fence_batch_);
+ 
+   IGraphicsCaptureSession* session = nullptr;
+   hr = pool->CreateCaptureSession(item, &session);
+@@ -631,6 +778,9 @@
+     return false;
+   }
+   zc_ = true;
++  // [cap-eff] 事件订阅放到纹理发现之后再装：发现循环里会先 TryGetNextFrame 占住帧；
++  // 之前放在 pool 创建后 → 紧接着的发现循环里 TryGetNextFrame 崩（pool 对象被回收？见 CAPTURE_EFF.md）。
++  InstallFrameEvent();
+   return true;
+ }
+ 
+@@ -638,7 +788,11 @@
+   if (!zc_ || !pool_ || !out_idx) return false;
+   auto* pool = static_cast<IDirect3D11CaptureFramePool*>(pool_);
+   IDirect3D11CaptureFrame* frame = nullptr;
++  const double tt0 = NowSeconds();
+   HRESULT hr = pool->TryGetNextFrame(&frame);
++  prof_.try_ms += NowSeconds() - tt0;
++  ++prof_.polls;
++  ++prof_.calls;
+   if (FAILED(hr) || !frame) return false;
+ 
+   // [opt-p0] 有界 drain：WGC 帧池是 FIFO（TryGetNextFrame 拿队首＝最老的一帧）。
+@@ -656,6 +810,7 @@
+   //   现在对每一张取到的帧（含被丢弃的）按时间顺序更新：连续时间戳差 = 真源到达间隔；
+   //   WGC 池积压/溢出（我们掉队）时 dt 会被拉长 → 读数是保守下界。source_fps()/source_frame_ms()
+   //   从此 = 真源到达 EMA；cadence 的 dt 也改用它（不再用渲染帧之间的 drain 跨度）。
++  const double tdrain0 = NowSeconds();
+   INT64 frame_st = UpdateSourceTime(frame);
+   for (int i = 0; i < max_extra; ++i) {
+     IDirect3D11CaptureFrame* newer = nullptr;
+@@ -667,6 +822,7 @@
+     ++dropped;
+     frame_st = UpdateSourceTime(frame);
+   }
++  prof_.drain_ms += NowSeconds() - tdrain0;
+   if (dropped > 0) {
+     drain_dropped_ += static_cast<uint64_t>(dropped);
+     ++drain_events_;
+@@ -677,12 +833,19 @@
+ 
+   // 以下只对最终保留的（最新）帧做：取纹理 / size 检查 / 池下标查找。
+   // 源帧时间戳 frame_st 已在上面的 drain 循环里对每张帧（含被丢的）调过 UpdateSourceTime。
++  // [cap-eff] 实测：get_Surface 每次返回一个新的 wrapper 指针（surface→idx 缓存命中 ~10%、
++  //   还带回収后地址复用的 ABA 风险）→ 不做缓存；逐段计时显示这些 COM 调用的总计 <0.05 ms/对。
++  int idx = -1;
++  const double ts0 = NowSeconds();
+   ID3D11Texture2D* tex = nullptr;
+   GetFrameTexture(frame, &tex);
++  prof_.surf_ms += NowSeconds() - ts0;
+   // [resize] 帧纹理尺寸变化（窗口 resize / 无边框切换）：标记 + 丢弃，交给 main 重建
+   if (tex) {
++    const double tdsc0 = NowSeconds();
+     D3D11_TEXTURE2D_DESC d{};
+     tex->GetDesc(&d);
++    prof_.desc_ms += NowSeconds() - tdsc0;
+     if (d.Width != width_ || d.Height != height_) {
+       Logf("[wgc-zc] 帧尺寸变化 %ux%u -> %ux%u（标记重建）", width_, height_, d.Width, d.Height);
+       size_changed_ = true;
+@@ -691,7 +854,7 @@
+       return false;
+     }
+   }
+-  int idx = -1;
++  const double tlk0 = NowSeconds();
+   for (int i = 0; i < tex_count_; ++i) {
+     if (tex_[i] == tex) {
+       idx = i;
+@@ -699,31 +862,38 @@
+     }
+   }
+   if (tex) tex->Release();
++  prof_.lookup_ms += NowSeconds() - tlk0;
+   if (idx < 0) {
+     CloseCaptureFrame(frame);
+     return false;
+   }
+   if (frame_[idx]) ReleaseTexture(idx);
+   frame_[idx] = frame;
++  frame_fence_[idx] = 0;  // [cap-eff] 等下面批量/兜底 Signal 赋新值
+   src_time_[idx] = frame_st;
+-  auto* q = static_cast<ID3D12CommandQueue*>(queue_);
+-  auto* f = static_cast<ID3D12Fence*>(fence_);
+-  ++fence_val_;
+-  q->Signal(f, fence_val_);
+-  frame_fence_[idx] = fence_val_;
++  ++fence_unsignaled_;
++  if (fence_batch_ <= 1 || fence_unsignaled_ >= fence_batch_) SignalFenceAll();
+   *out_idx = idx;
+   return true;
+ }
+ 
+ bool WgcCapture::WaitTexture(int idx) {
+   if (!zc_ || idx < 0 || idx >= tex_count_ || !frame_[idx]) return false;
++  if (frame_fence_[idx] == 0) SignalFenceAll();  // [cap-eff] 兜底：还没赋 fence → 现在补 Signal
+   auto* f = static_cast<ID3D12Fence*>(fence_);
+   const UINT64 want = frame_fence_[idx];
++  const double tw0 = NowSeconds();
++  ++prof_.wait_calls;
+   if (f->GetCompletedValue() < want) {
++    ++prof_.wait_blocked;
++    const double tb0 = NowSeconds();
+     f->SetEventOnCompletion(want, fence_event_);
+     WaitForSingleObject(fence_event_, 2000);
+-  }
+-  return f->GetCompletedValue() >= want;
++    prof_.wait_block_ms += NowSeconds() - tb0;
++  }
++  const bool ok = f->GetCompletedValue() >= want;
++  prof_.wait_ms += NowSeconds() - tw0;
++  return ok;
+ }
+ 
+ void WgcCapture::ReleaseTexture(int idx) {
+--- a/src/capture.h
++++ b/src/capture.h
+@@ -56,6 +56,14 @@
+   bool size_changed() const { return wgc_mode_ && wgc_.size_changed(); }
+   // [toggle-fix] WGC 帧池当前被持有的帧数（0..10；耗尽=拿不到帧）
+   int held_count() const { return wgc_mode_ ? wgc_.held_count() : 0; }
++  // [cap-eff] WGC FrameArrived 事件句柄（nullptr=无事件 → 主循环走旧 Sleep(1) 轮询）
++  HANDLE frame_event() const { return wgc_mode_ ? wgc_.frame_event() : nullptr; }
++  // [cap-eff] 取走 WGC 逐段计时（窗口增量；非 WGC 返回 false）
++  bool take_wgc_prof(WgcCapture::Prof* out) {
++    if (!wgc_mode_) return false;
++    wgc_.take_prof(out);
++    return true;
++  }
+   // DXGI 上报的「自上次采集以来累积了多少源帧」
+   uint32_t last_accumulated_frames() const { return last_accumulated_; }
+   // 诊断计数：采集尝试次数 / 拿到新画面的次数 / 等拷贝落地的总毫秒数
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1697,6 +1697,10 @@
+          sumIter = 0;
+   double sumFenceGrab = 0, sumFenceRender = 0;   // 审计：区分「抓前等槽 c」/「渲前等槽 r」
+   uint32_t nFenceGrab = 0, nFenceRender = 0;
++  // [cap-eff] 事件驱动等待统计（XMX_WGC_EVENT=1 时用 MsgWaitForMultipleObjectsEx 等 FrameArrived）
++  double sumEvWait = 0;
++  uint32_t nEvWait = 0;
++  const int wgc_wait_ms = EnvInt("XMX_WGC_WAIT_MS", 1);
+   uint32_t loopCount = 0;
+   uint64_t lastTimeouts = 0, lastNoFrame = 0;
+   // [lat] 延迟打点：WGC 源帧 SystemRelativeTime → 本对 RenderPair 返回（present 已发出）
+@@ -2788,15 +2792,34 @@
+           const double accMs = (sumFence + sumCopy + sumRender + sumGrab + sumSleep1 + sumRel +
+                                 sumSpin + sumZ + sumStat + sumPeek + sum2s) * 1000.0;
+           loopOtherMs = totMs - accMs;
++          WgcCapture::Prof wprof{};
++          capture.take_wgc_prof(&wprof);
+           if (verbose) {
+             Logf("[fence] 抓前(等槽c) %.1f ms x%u 次 / 渲前(等槽r) %.1f ms x%u 次",
+                  sumFenceGrab * 1000.0, nFenceGrab, sumFenceRender * 1000.0, nFenceRender);
+-            Logf("[loop2] 迭代 %u 次，%.0fms/2s = render %.0f + grab %.0f + sleep1 %.0f + rel %.0f + spin %.0f + z %.0f + stat %.0f + peek %.0f + 2s %.0f + other %.0f",
++            Logf("[loop2] 迭代 %u 次，%.0fms/2s = render %.0f + grab %.0f + sleep1 %.0f + rel %.0f + spin %.0f + z %.0f + stat %.0f + peek %.0f + copy %.0f + fence %.0f + 2s %.0f + other %.0f",
+                  loopCount, totMs, sumRender * 1000.0, sumGrab * 1000.0, sumSleep1 * 1000.0,
+                  sumRel * 1000.0, sumSpin * 1000.0, sumZ * 1000.0, sumStat * 1000.0,
+-                 sumPeek * 1000.0, sum2s * 1000.0, loopOtherMs);
++                 sumPeek * 1000.0, sumCopy * 1000.0, sumFence * 1000.0, sum2s * 1000.0,
++                 loopOtherMs);
++            // [cap-eff] 每对(平均)归因：grab/copy/fence/sleep1 + WGC 逐段（try/drain/surface/…）
++            const double pn = fps_count > 0 ? double(fps_count) : 1.0;
++            Logf("[loop2-pair] 每对 %.1f 对: iter %.2f | render %.2f grab %.2f copy %.2f fence %.2f sleep1 %.2f peek %.2f rel %.2f spin %.2f | evwait %u 次 %.1f ms | wgc try %.2f drain %.2f surf %.2f desc %.2f lookup %.2f qsignal %.2f wait %.2f (阻塞 %.2f, %llu/%llu 次) polls %llu sigs %llu qsignals %llu",
++                 double(fps_count), sumIter * 1000.0 / pn, sumRender * 1000.0 / pn,
++                 sumGrab * 1000.0 / pn, sumCopy * 1000.0 / pn, sumFence * 1000.0 / pn,
++                 sumSleep1 * 1000.0 / pn, sumPeek * 1000.0 / pn, sumRel * 1000.0 / pn,
++                 sumSpin * 1000.0 / pn, nEvWait, sumEvWait * 1000.0,
++                 wprof.try_ms * 1000.0 / pn, wprof.drain_ms * 1000.0 / pn,
++                 wprof.surf_ms * 1000.0 / pn, wprof.desc_ms * 1000.0 / pn,
++                 wprof.lookup_ms * 1000.0 / pn, wprof.signal_ms * 1000.0 / pn,
++                 wprof.wait_ms * 1000.0 / pn, wprof.wait_block_ms * 1000.0 / pn,
++                 (unsigned long long)wprof.wait_blocked, (unsigned long long)wprof.wait_calls,
++                 (unsigned long long)wprof.polls, (unsigned long long)wprof.signals,
++                 (unsigned long long)wprof.qsignals);
+           }
+           sumSleep1 = sumRel = sumSpin = sumZ = sumStat = sumPeek = sum2s = sumIter = 0.0;
++          sumEvWait = 0.0;
++          nEvWait = 0;
+           sumFence = sumCopy = sumRender = sumGrab = 0.0;
+           sumFenceGrab = sumFenceRender = 0.0;
+           nFenceGrab = nFenceRender = 0;
+@@ -2942,7 +2965,19 @@
+           }
+         }
+         const double tSl0 = NowSeconds();
+-        Sleep(1);
++        // [cap-eff] 事件驱动 WGC：FrameArrived handler 只 SetEvent → 这里等 event + 窗口消息；
++        // 帧到即醒（不用等 Sleep(1) 的 1–1.5ms 定时器）。超时 wgc_wait_ms 仅作兜底（默认 1ms）。
++        // XMX_WGC_EVENT=0 → frame_event()==nullptr → 原 Sleep(1) 轮询不变。
++        HANDLE fev = capture.frame_event();
++        if (fev) {
++          DWORD wer = MsgWaitForMultipleObjectsEx(1, &fev, (DWORD)(wgc_wait_ms < 0 ? 0 : wgc_wait_ms),
++                                                  QS_ALLINPUT, MWMO_INPUTAVAILABLE);
++          (void)wer;
++          sumEvWait += NowSeconds() - tSl0;
++          ++nEvWait;
++        } else {
++          Sleep(1);
++        }
+         sumSleep1 += NowSeconds() - tSl0;
+       }
+     }

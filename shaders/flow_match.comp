@@ -1,0 +1,190 @@
+#version 460
+// XMX 块匹配（多级）：int8 协同矩阵（M=8 N=16 K=32, int8->int32），
+// 一次给 8 个块 × 16 个候选位移打分。
+//
+// 三级搜索由 C++ 侧对同一管线连续 dispatch 三次，push constant pc.pad = 候选间距：
+//   pad == 0   粗级：候选 = tile 中心 ±1.5*16 的 4x4 绝对网格（间距 16 全分辨率像素）
+//   pad == 4   细级：候选网格中心 = tile 中心 + 上一级该 tile 首块的位移，间距 4
+//   pad == 1   精级：间距 1，并在 argmin 后做抛物线亚像素拟合
+//              （邻居候选的 SSD 都在矩阵乘结果里，拟合零额外采样）
+//
+// 布局推导（关键）：
+//   块匹配的 prev 采样位置同时依赖「哪个块」和「哪个候选」，不能直接写成 GEMM；
+//   把候选定义成 tile 级共享的**绝对位置**后就能分离：
+//     A[8][32]  = 8 个块（tile 4x2 个半分辨率 8x8 块）的 cur 采样（int8）
+//     B[32][16] = 16 个候选位置的 prev patch（tile 邻域内的绝对位置，8 块共用）
+//     C[8][16]  = A*B = 点积；SSD = |a|^2 + |b|^2 - 2*a·b（用 C 的负二倍 + 能量项），每块取 argmin
+//   位移 = 候选绝对位置 - 块原点。
+//
+// 输出写到 uCoarse（RGBA16F，半分辨率，xy = 位移，单位全分辨率像素，精级含亚像素）。
+layout(local_size_x = 32, local_size_y = 1) in;
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(binding = 0) uniform sampler2D uPrev;
+layout(binding = 1) uniform sampler2D uCur;
+layout(binding = 4, rgba16f) uniform image2D uCoarse;
+
+layout(push_constant) uniform PC {
+  float t;
+  int use_flow;
+  int width;
+  int height;
+  float inv_width;
+  float inv_height;
+  int flow_div;
+  int pad;   // 候选间距：0 = 粗级(16)，>0 = 细级/精级（该值即间距）
+} pc;
+
+const int kBlock = 8;      // 半分辨率像素（= 16 全分辨率像素）
+const int kTileX = 4;      // tile = 4x2 块 = 8 块
+const int kTileY = 2;
+const int kCand = 16;      // 4x4 候选
+const int kK = 32;         // 每块 32 个采样点
+const int kPitchCoarse = 16;
+
+shared int8_t sA[8 * 32];
+shared int8_t sB[32 * 16];
+shared int32_t sC[8 * 16];
+shared int32_t sZero[8 * 16];
+shared int Ea[8];
+shared int Eb[16];
+shared int sSsd[8 * 16];   // 精级抛物线拟合用
+shared int bestC[8];
+
+float lumaAt(sampler2D s, ivec2 p) {
+  ivec2 maxp = ivec2(pc.width - 1, pc.height - 1);
+  vec3 c = texelFetch(s, clamp(p, ivec2(0), maxp), 0).rgb;
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// 亮度 -> int8（中心 0.5 映射到 0，范围 ±127）
+int q8(float l) {
+  return clamp(int(round(l * 255.0 - 128.0)), -127, 127);
+}
+
+// 32 个采样点（块内 16x16 全分辨率像素）：x = 0,4,8,12；y = 0,2,...,14
+ivec2 sampleOff(int k) {
+  return ivec2((k % 4) * 4, (k / 4) * 2);
+}
+
+// 第 c 个候选的绝对位置（全分辨率像素）：中心 ±1.5*pitch 的 4x4 网格
+ivec2 candAbs(int c, ivec2 center, int pitch) {
+  return center + ivec2((c % 4) * pitch, (c / 4) * pitch) - ivec2((pitch * 3) / 2);
+}
+
+void main() {
+  ivec2 half_size = ivec2((pc.width + pc.flow_div - 1) / pc.flow_div,
+                          (pc.height + pc.flow_div - 1) / pc.flow_div);
+  ivec2 tile = ivec2(int(gl_WorkGroupID.x), int(gl_WorkGroupID.y)) * ivec2(kTileX, kTileY);
+  if (tile.x >= half_size.x || tile.y >= half_size.y) return;
+  const int d = pc.flow_div;
+  const int lid = int(gl_LocalInvocationIndex);
+  const int pitch = (pc.pad == 0) ? kPitchCoarse : pc.pad;
+
+  // tile 左上角块的原点 / tile 中心（全分辨率像素）
+  ivec2 p0 = tile * (kBlock * d);
+  ivec2 center = p0 + ivec2(kTileX * kBlock * d / 2, kTileY * kBlock * d / 2);
+
+  // 细级/精级：候选网格以上一级该 tile 首块的结果为中心
+  if (pc.pad != 0) {
+    center += ivec2(round(imageLoad(uCoarse, tile * kBlock).xy));
+  }
+
+  // A：8 块 × 32 采样（cur）
+  for (int i = lid; i < 8 * 32; i += 32) {
+    int b = i / 32;
+    int k = i % 32;
+    ivec2 pb = p0 + ivec2((b % kTileX) * kBlock * d, (b / kTileX) * kBlock * d);
+    sA[i] = int8_t(q8(lumaAt(uCur, pb + sampleOff(k))));
+  }
+  // B：32 采样 × 16 候选（prev，tile 级共享的绝对位置）
+  for (int i = lid; i < 32 * 16; i += 32) {
+    int k = i / 16;
+    int c = i % 16;
+    sB[i] = int8_t(q8(lumaAt(uPrev, candAbs(c, center, pitch) + sampleOff(k))));
+  }
+  // 能量项（SSD 用）
+  for (int b = lid; b < 8; b += 32) {
+    int e = 0;
+    for (int k = 0; k < 32; ++k) {
+      int v = int(sA[b * 32 + k]);
+      e += v * v;
+    }
+    Ea[b] = e;
+  }
+  for (int c = lid; c < 16; c += 32) {
+    int e = 0;
+    for (int k = 0; k < 32; ++k) {
+      int v = int(sB[k * 16 + c]);
+      e += v * v;
+    }
+    Eb[c] = e;
+  }
+  for (int i = lid; i < 8 * 16; i += 32) sZero[i] = 0;
+  barrier();
+
+  coopmat<int8_t, gl_ScopeSubgroup, 8, 32, gl_MatrixUseA> A;
+  coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> B;
+  coopmat<int32_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> C;
+  coopMatLoad(A, sA, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(B, sB, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(C, sZero, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+  C = coopMatMulAdd(A, B, C);
+  coopMatStore(C, sC, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+
+  // 每块算 SSD 并选最小候选
+  for (int b = lid; b < 8; b += 32) {
+    int best = 0;
+    int bestv = 0x7fffffff;
+    for (int c = 0; c < 16; ++c) {
+      int ssd = Ea[b] + Eb[c] - 2 * sC[b * 16 + c];
+      sSsd[b * 16 + c] = ssd;
+      if (ssd < bestv) {
+        bestv = ssd;
+        best = c;
+      }
+    }
+    bestC[b] = best;
+  }
+  barrier();
+
+  // 写回：每块 8x8 半分辨率像素，xy = 位移（候选位置 - 块原点，全分辨率像素）。
+  // 精级（pitch==1）：用左右/上下邻居候选的 SSD 做抛物线顶点拟合，得到亚像素位移。
+  for (int b = lid; b < 8; b += 32) {
+    int best = bestC[b];
+    float dx = 0.0, dy = 0.0;
+    if (pitch == 1) {
+      int cx = best % 4;
+      int cy = best / 4;
+      int c0 = sSsd[b * 16 + best];
+      if (cx > 0 && cx < 3) {
+        int l = sSsd[b * 16 + best - 1];
+        int r = sSsd[b * 16 + best + 1];
+        int den = l - 2 * c0 + r;
+        if (den > 0) dx = clamp(float(l - r) / (2.0 * float(den)), -0.75, 0.75);
+      }
+      if (cy > 0 && cy < 3) {
+        int u = sSsd[b * 16 + best - 4];
+        int dn = sSsd[b * 16 + best + 4];
+        int den = u - 2 * c0 + dn;
+        if (den > 0) dy = clamp(float(u - dn) / (2.0 * float(den)), -0.75, 0.75);
+      }
+    }
+    ivec2 pb = p0 + ivec2((b % kTileX) * kBlock * d, (b / kTileX) * kBlock * d);
+    vec2 disp = vec2(candAbs(best, center, pitch) - pb) + vec2(dx, dy);
+    ivec2 bh = tile + ivec2((b % kTileX) * kBlock, (b / kTileX) * kBlock);
+    for (int yy = 0; yy < kBlock; ++yy) {
+      for (int xx = 0; xx < kBlock; ++xx) {
+        ivec2 px = bh + ivec2(xx, yy);
+        if (px.x < half_size.x && px.y < half_size.y) {
+          imageStore(uCoarse, px, vec4(disp, 0.0, 0.0));
+        }
+      }
+    }
+  }
+}

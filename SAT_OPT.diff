@@ -1,0 +1,167 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1258,6 +1258,51 @@
+     FILE* redir = nullptr;
+     if (_wfopen_s(&redir, logPath.c_str(), L"a") == 0 && redir) {
+       _dup2(_fileno(redir), _fileno(stderr));
++    }
++  }
++
++  // [opt-sat] 调度优先级 A/B（默认不改 = 与 70DFC6A1 基线一致）：
++  //   XMX_PROC_PRIORITY   = none(默认)|normal|above|high
++  //   XMX_THREAD_PRIORITY = none(默认)|normal|high|critical
++  // 背景：SB 1080p 满载（SB ~4.1s CPU/2s、GPU ~96%）时主循环被 CPU 调度拖慢（loop other 343ms/2s）。
++  // 只动本进程 + 本线程（主循环就住在 RunApp 的当前线程）；不注入/不改游戏进程。
++  {
++    auto lowerEnv = [](const char* name, char* out, size_t cap) {
++      const char* v = std::getenv(name);
++      size_t i = 0;
++      if (v) {
++        for (; v[i] && i + 1 < cap; ++i) {
++          const char c = v[i];
++          out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
++        }
++      }
++      out[i] = 0;
++    };
++    char pb[24] = {};
++    char tb[24] = {};
++    lowerEnv("XMX_PROC_PRIORITY", pb, sizeof(pb));
++    lowerEnv("XMX_THREAD_PRIORITY", tb, sizeof(tb));
++    DWORD pc = 0;
++    if (std::strcmp(pb, "high") == 0) pc = HIGH_PRIORITY_CLASS;
++    else if (std::strcmp(pb, "above") == 0) pc = ABOVE_NORMAL_PRIORITY_CLASS;
++    else if (std::strcmp(pb, "normal") == 0) pc = NORMAL_PRIORITY_CLASS;
++    if (pc) {
++      const BOOL ok = SetPriorityClass(GetCurrentProcess(), pc);
++      Logf("[sat] 进程优先级(%s) -> %s (GetPriorityClass=0x%lX)", pb,
++           ok ? "已设置" : "设置失败", (unsigned long)GetPriorityClass(GetCurrentProcess()));
++    } else {
++      Logf("[sat] 进程优先级 -> 默认（未改, GetPriorityClass=0x%lX）",
++           (unsigned long)GetPriorityClass(GetCurrentProcess()));
++    }
++    int tp = 0;
++    if (std::strcmp(tb, "critical") == 0) tp = THREAD_PRIORITY_TIME_CRITICAL;
++    else if (std::strcmp(tb, "high") == 0) tp = THREAD_PRIORITY_HIGHEST;
++    else if (std::strcmp(tb, "normal") == 0) tp = THREAD_PRIORITY_NORMAL;
++    if (tp) {
++      const BOOL ok = SetThreadPriority(GetCurrentThread(), tp);
++      Logf("[sat] 主循环线程优先级(%s) -> %s", tb, ok ? "已设置" : "设置失败");
++    } else {
++      Logf("[sat] 主循环线程优先级 -> 默认（未改）");
+     }
+   }
+ 
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -364,6 +364,76 @@
+                                    VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME};
+   if (xmx_active_) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+ 
++  // [opt-sat] Vulkan 队列全局优先级（VK_KHR_global_priority；Arc 140V 支持 HIGH/REALTIME）。
++  // 默认 0=关（与 70DFC6A1 基线一致）。XMX_VK_QUEUE_PRIORITY = 0 off | 1 medium | 2 high | 3 realtime。
++  // 背景：GPU 被游戏占满 → 我们的 compute/present 在同队列里排在后面（prevcopy/npuin/present 阻塞）。
++  // 给队列设 global priority 让驱动优先调度我们的提交。任何一步不支持或 vkCreateDevice 拒绝 → 回退普通队列。
++  const int qp_req = std::clamp(EnvInt("XMX_VK_QUEUE_PRIORITY", 0), 0, 3);
++  bool qp_ext = false;
++  VkQueueGlobalPriority qp_use = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++  const char* qp_name = "OFF";
++  VkDeviceQueueGlobalPriorityCreateInfoKHR qp_ci{
++      VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
++  VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR qp_query{
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR};
++  if (qp_req > 0) {
++    uint32_t ec = 0;
++    vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ec, nullptr);
++    std::vector<VkExtensionProperties> ep(ec);
++    vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ec, ep.data());
++    bool has_ext = false;
++    for (auto& e : ep) {
++      if (std::strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) has_ext = true;
++    }
++    if (!has_ext) {
++      Logf("[vk] queue 全局优先级: 设备无 %s → 跳过高优先级（普通队列）",
++           VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
++    } else {
++      VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
++      qf.pNext = &qp_query;
++      vkGetPhysicalDeviceFeatures2(physical_device_, &qf);
++      if (!qp_query.globalPriorityQuery) {
++        Logf("[vk] queue 全局优先级: globalPriorityQuery feature=false → 跳过（普通队列）");
++      } else {
++        VkQueueFamilyGlobalPriorityPropertiesKHR props{
++            VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR};
++        VkQueueFamilyProperties2 f2q{VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2};
++        f2q.pNext = &props;
++        uint32_t one = 1;
++        vkGetPhysicalDeviceQueueFamilyProperties2(physical_device_, &one, &f2q);
++        auto rankOf = [](VkQueueGlobalPriority p) {
++          switch (p) {
++            case VK_QUEUE_GLOBAL_PRIORITY_LOW: return 0;
++            case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM: return 1;
++            case VK_QUEUE_GLOBAL_PRIORITY_HIGH: return 2;
++            case VK_QUEUE_GLOBAL_PRIORITY_REALTIME: return 3;
++            default: return 1;
++          }
++        };
++        bool supported[4] = {false, false, false, false};
++        for (uint32_t i = 0; i < props.priorityCount && i < VK_MAX_GLOBAL_PRIORITY_SIZE; ++i) {
++          supported[rankOf(props.priorities[i])] = true;
++        }
++        static const VkQueueGlobalPriority kPrio[4] = {
++            VK_QUEUE_GLOBAL_PRIORITY_LOW, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM,
++            VK_QUEUE_GLOBAL_PRIORITY_HIGH, VK_QUEUE_GLOBAL_PRIORITY_REALTIME};
++        static const char* kPrioName[4] = {"LOW", "MEDIUM", "HIGH", "REALTIME"};
++        for (int r = qp_req; r >= 1; --r) {
++          if (supported[r]) {
++            qp_use = kPrio[r];
++            qp_name = kPrioName[r];
++            qp_ext = true;
++            break;
++          }
++        }
++        Logf("[vk] queue 全局优先级: 支持=[%s%s%s%s] 请求=%d → 使用=%s (ext=%s, feature=1)",
++             supported[0] ? "LOW " : "", supported[1] ? "MEDIUM " : "",
++             supported[2] ? "HIGH " : "", supported[3] ? "REALTIME " : "", qp_req, qp_name,
++             VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
++      }
++    }
++  }
++
+   VkPhysicalDeviceShaderFloat16Int8Features f16{
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+   f16.shaderFloat16 = VK_TRUE;
+@@ -376,6 +446,14 @@
+ 
+   VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+   f2.pNext = xmx_active_ ? static_cast<void*>(&cm) : static_cast<void*>(&f16);
++
++  if (qp_ext) {
++    qp_query.globalPriorityQuery = VK_TRUE;
++    f16.pNext = &qp_query;  // 链尾：cm → f16 → qp_query
++    exts.push_back(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
++    qp_ci.globalPriority = qp_use;
++    q.pNext = &qp_ci;
++  }
+ 
+   VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+   ci.queueCreateInfoCount = 1;
+@@ -385,6 +463,18 @@
+   ci.pNext = &f2;
+ 
+   VkResult r = vkCreateDevice(physical_device_, &ci, nullptr, &device_);
++  if (r != VK_SUCCESS && qp_ext) {
++    // 驱动拒绝高优先级：回退普通队列（重新组成不带 priority 的链）再试一次。
++    Logf("[vk] 带 queue 优先级(%s) 的 vkCreateDevice 失败: %s → 回退普通队列重试", qp_name,
++         vk_result_name(r));
++    qp_ext = false;
++    exts.pop_back();
++    f16.pNext = nullptr;
++    q.pNext = nullptr;
++    ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
++    ci.ppEnabledExtensionNames = exts.data();
++    r = vkCreateDevice(physical_device_, &ci, nullptr, &device_);
++  }
+   if (r != VK_SUCCESS) {
+     Logf("[vk] vkCreateDevice 失败: %s", vk_result_name(r));
+     return false;

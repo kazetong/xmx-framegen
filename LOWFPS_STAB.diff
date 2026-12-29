@@ -1,0 +1,187 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -2210,6 +2210,25 @@
+   const bool stall_wd_on = EnvFlag("XMX_PRESENT_STALL_WATCHDOG", true);
+   const double stall_block_ms = EnvDouble("XMX_PRESENT_STALL_MS", 100.0);
+   const double stall_cooldown_ms = EnvDouble("XMX_PRESENT_STALL_COOLDOWN_MS", 500.0);
++  // [lowfps-stability 2026-12-19] 低帧下 watchdog 误触发修复。
++  //   现场（鸣潮 38–45fps，15:38:39 起）：游戏自己卡一下（[srcgap] 233–992ms）→ 1s 窗只有 2 对
++  //   (1.9fps<20) / 单对「呈现」159.7ms>100 → 软复位 19 次 + rebuild 12 次；每次软复位都清
++  //   gov/EMA → 低帧状态反复重来，输出 30–67 再也回不到 110+。纯低帧不是 present stall：
++  //   源帧率本身 <50 时「绝对 20fps/100ms」阈值必然误伤。
++  //   修：(a) 源帧大空档 [srcgap]>150ms 后 grace 内 watchdog 全域静默，并重整 1s/2s 窗；
++  //        (b) 低帧（源 EMA<stall_lowfps_fps / frac_on / guard_on / backoff）时：关掉绝对
++  //            「渲染 fps<20」窗判据；单对 present / worker 阻塞阈值 = max(100, 150, 4×源帧 ms)
++  //            × max(1,frames/2)（32fps、frames=3 → max(150,125)*1.5=225ms；60fps→100ms 不变）。
++  //            150ms 下限来自日志：41–47fps、frames=2 时正常对本身可达 103–125ms。
++  //   XMX_STALL_WD_LOWFPS=0 回旧判据（A/B）；XMX_STALL_WD_LOWFPS_FPS 默认 50；
++  //   XMX_STALL_WD_GAP_GRACE_MS 默认 2500。
++  const bool stall_lowfps_adapt = EnvFlag("XMX_STALL_WD_LOWFPS", true);
++  const double stall_lowfps_fps = EnvDouble("XMX_STALL_WD_LOWFPS_FPS", 50.0);
++  const double stall_gap_grace_ms = EnvDouble("XMX_STALL_WD_GAP_GRACE_MS", 2500.0);
++  double stall_srcgap_until = 0.0;  // 最近一次 [srcgap]>150ms 后的 watchdog 静默截止（NowSeconds 时基）
++  uint32_t stall_suppressed = 0;    // 被低帧自适应放过的「本会触发」次数（诊断）
++  uint32_t stall_suppressed_reported = 0;
++  double stall_suppress_log_t = 0.0;
+   int stall_streak = 0;
+   int stall_soft_n = 0, stall_rebuild_n = 0;
+   double stall_last_soft_t = 0.0;
+@@ -2233,6 +2252,23 @@
+     }
+   }
+   size_t testStallIdx = 0;
++
++  // [lowfps-stability] 当前是否低帧（watchdog 阈值自适应）。只读当前状态，无副作用。
++  auto stall_lowfps_now = [&]() -> bool {
++    if (!stall_lowfps_adapt) return false;
++    const double sf = capture.source_fps();
++    return (sf > 0.0 && sf < stall_lowfps_fps) || gov.frac_on || gov.guard_on ||
++           gov.backoff_level > 0;
++  };
++  // 低帧下「单对呈现 / worker 阻塞」阈值的放宽版：基线 100ms 是 60fps×2 帧/对的预算；
++  // 源帧间隔大（4×src_ms）或每对帧数多（frames/2）时按比例给预算。非低帧 → 原阈值。
++  auto stall_block_eff_ms = [&](uint32_t frames_used) -> double {
++    if (!stall_lowfps_now()) return stall_block_ms;
++    const double src_ms = capture.source_frame_ms() > 1.0 ? capture.source_frame_ms() : 0.0;
++    // 低帧下至少 150ms（日志：41–47fps、frames=2 时正常对 103–125ms → 原 100ms 必误触发）。
++    const double by_src = std::max({stall_block_ms, 150.0, src_ms * 4.0});
++    return by_src * std::max(1.0, double(frames_used) / 2.0);
++  };
+ 
+   MSG msg{};
+   bool running = true;
+@@ -2629,6 +2665,12 @@
+                  NowSeconds() - tRunStart, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                  sdt_ms, ProcLabelForLog(GetForegroundWindow()).c_str(),
+                  IsTargetForegroundNow(target_window) ? 1 : 0, focus_test_force ? 1 : 0);
++            // [lowfps-stability] 源帧大空档 → watchdog 全域静默 grace，并丢掉含空档的 fps 统计窗
++            //   （空档里本来就没有可渲染的源帧，拿「1s 渲了几对」判 stall 必然误伤）。
++            stall_srcgap_until = NowSeconds() + stall_gap_grace_ms / 1000.0;
++            stall_streak = 0;
++            stall_win_t0 = 0.0;
++            stall_win_n = 0;
+           }
+         }
+         lastSrcGapTs = src_ts;
+@@ -2901,29 +2943,59 @@
+           }
+           // [present-stall] 逐对看门狗：单对「呈现」墙钟 >100ms → 标记复位；
+           //   另外统计 1s 窗的渲染 fps，<20 → 也标记复位（复位后 2–4s 静默期不判，避开启动/重建）。
++          //   [lowfps-stability] srcgap grace 内全部静默；低帧时单对阈值按 stall_block_eff_ms() 放宽，
++          //   绝对「渲染 fps<20」窗判据关闭（32–40fps 源上它必然反复误触发 → 软复位/rebuild 循环）。
+           if (stall_wd_on) {
+             const double tW = NowSeconds();
+-            if (tW >= stall_grace_until) {
++            if (tW < stall_srcgap_until) {
++              // 源帧大空档后的 grace：重新开窗，不判 stall。
++              stall_streak = 0;
++              stall_win_t0 = tW;
++              stall_win_n = 0;
++            } else if (tW >= stall_grace_until) {
++              const bool lowfps_wd = stall_lowfps_now();
++              const double blockEff = stall_block_eff_ms(frames);
+               const double presNow = double(renderer.last_present_ms());
+-              if (presNow > stall_block_ms) {
++              if (presNow > blockEff) {
+                 ++stall_streak;
+                 if (!stall_reset_due) {
+-                  Logf("[present-stall] 本对呈现 %.1f ms > %.0f ms（连续 %d；等图 %.1f / 单帧 %.1f ms）→ 标记复位",
+-                       presNow, stall_block_ms, stall_streak, double(renderer.last_acquire_ms()),
+-                       double(renderer.last_gpu_ms()));
++                  Logf("[present-stall] 本对呈现 %.1f ms > %.0f ms（连续 %d；等图 %.1f / 单帧 %.1f ms；源EMA %.1f fps frames=%u lowfps=%d）→ 标记复位",
++                       presNow, blockEff, stall_streak, double(renderer.last_acquire_ms()),
++                       double(renderer.last_gpu_ms()), capture.source_fps(), frames,
++                       lowfps_wd ? 1 : 0);
+                   stall_reset_due = true;
+                 }
+               } else {
+                 stall_streak = 0;
++                if (presNow > stall_block_ms) {
++                  // 旧阈值会触发，被低帧自适应阈值放过（诊断证据；限频 2s）。
++                  ++stall_suppressed;
++                  if (tW - stall_suppress_log_t > 2.0) {
++                    stall_suppress_log_t = tW;
++                    Logf("[present-stall] 低帧抑制: 本对呈现 %.1f ms > %.0f 但 ≤ 放宽阈值 %.0f ms（源EMA %.1f fps frames=%u frac=%d）→ 不触发",
++                         presNow, stall_block_ms, blockEff, capture.source_fps(), frames,
++                         gov.frac_on ? 1 : 0);
++                  }
++                }
+               }
+               if (stall_win_t0 <= 0.0) stall_win_t0 = tW;
+               ++stall_win_n;
+               const double wdt = tW - stall_win_t0;
+               if (wdt >= 1.0) {
+                 const double wfps = double(stall_win_n) / wdt;
+-                if (wfps < 20.0 && !stall_reset_due && tW > stall_win_ignore_until) {
+-                  Logf("[present-stall] 1s 窗渲染 %.1f fps < 20（n=%u）→ 标记复位", wfps, stall_win_n);
+-                  stall_reset_due = true;
++                if (wfps < 20.0 && !stall_reset_due) {
++                  if (lowfps_wd) {
++                    // 低帧：绝对 20fps 判据不适用（渲染的是 pair，源本身只有 30–40fps）。
++                    ++stall_suppressed;
++                    if (tW - stall_suppress_log_t > 2.0) {
++                      stall_suppress_log_t = tW;
++                      Logf("[present-stall] 低帧抑制: 1s 窗渲染 %.1f fps < 20 但源EMA %.1f fps（frac=%d guard=%d）→ 不计 stall",
++                           wfps, capture.source_fps(), gov.frac_on ? 1 : 0, gov.guard_on ? 1 : 0);
++                    }
++                  } else if (tW > stall_win_ignore_until) {
++                    Logf("[present-stall] 1s 窗渲染 %.1f fps < 20（n=%u）→ 标记复位", wfps, stall_win_n);
++                    stall_reset_due = true;
++                  }
+                 }
+                 stall_win_t0 = tW;
+                 stall_win_n = 0;
+@@ -3232,17 +3304,46 @@
+                    ps.acq_avg_ms);
+             }
+             // [present-stall] worker 的 vkQueuePresentKHR 阻塞 max > 阈值 → 标记复位
+-            if (stall_wd_on && ps.wblk_max_ms > stall_block_ms && !stall_reset_due) {
+-              Logf("[present-stall] worker阻塞 max %.1f ms > %.0f ms（avg %.1f, n=%u）→ 标记复位",
+-                   ps.wblk_max_ms, stall_block_ms, ps.wblk_avg_ms, ps.wblk_n);
+-              stall_reset_due = true;
++            //   [lowfps-stability] srcgap grace 内不判；低帧时阈值按源帧间隔/frames 放宽。
++            if (stall_wd_on && !stall_reset_due && now >= stall_srcgap_until) {
++              const double wblkEff = stall_block_eff_ms(frames);
++              if (ps.wblk_max_ms > wblkEff) {
++                Logf("[present-stall] worker阻塞 max %.1f ms > %.0f ms（avg %.1f, n=%u；源EMA %.1f fps frames=%u lowfps=%d）→ 标记复位",
++                     ps.wblk_max_ms, wblkEff, ps.wblk_avg_ms, ps.wblk_n, capture.source_fps(),
++                     frames, stall_lowfps_now() ? 1 : 0);
++                stall_reset_due = true;
++              } else if (ps.wblk_max_ms > stall_block_ms) {
++                ++stall_suppressed;
++                if (now - stall_suppress_log_t > 2.0) {
++                  stall_suppress_log_t = now;
++                  Logf("[present-stall] 低帧抑制: worker阻塞 max %.1f ms > %.0f 但 ≤ 放宽阈值 %.0f ms → 不触发",
++                       ps.wblk_max_ms, stall_block_ms, wblkEff);
++                }
++              }
+             }
+           }
+         }
+         // [present-stall] 2s 窗渲染 fps <20 → 也标记复位（1s 窗判据在逐对看门狗里）
+-        if (stall_wd_on && fps < 20.0 && now > stall_win_ignore_until && !stall_reset_due) {
+-          Logf("[present-stall] 2s 窗渲染 %.1f fps < 20 → 标记复位", fps);
+-          stall_reset_due = true;
++        //   [lowfps-stability] 低帧（源 EMA<50 / frac_on / guard / backoff）时绝对 20fps 判据关闭；
++        //   srcgap grace 内不判。
++        if (stall_wd_on && fps < 20.0 && now > stall_win_ignore_until && !stall_reset_due &&
++            now >= stall_srcgap_until) {
++          if (stall_lowfps_now()) {
++            ++stall_suppressed;
++            if (now - stall_suppress_log_t > 2.0) {
++              stall_suppress_log_t = now;
++              Logf("[present-stall] 低帧抑制: 2s 窗渲染 %.1f fps < 20 但源EMA %.1f fps（frac=%d guard=%d）→ 不计 stall",
++                   fps, capture.source_fps(), gov.frac_on ? 1 : 0, gov.guard_on ? 1 : 0);
++            }
++          } else {
++            Logf("[present-stall] 2s 窗渲染 %.1f fps < 20 → 标记复位", fps);
++            stall_reset_due = true;
++          }
++        }
++        if (stall_suppressed != stall_suppressed_reported) {
++          Logf("[present-stall] 累计低帧抑制 %u 次（自上次 +%u）→ 未触发软复位/rebuild",
++               stall_suppressed, stall_suppressed - stall_suppressed_reported);
++          stall_suppressed_reported = stall_suppressed;
+         }
+         // [lowfps-cadence] 分数节拍窗摘要（默认 1 行/2s；XMX_LOWFPS_AUTO=0 时不打）：
+         //   本窗帧数分布 / 平均倍率 / 实际输出 fps / 均 dt / 末对 dt→frames(acc) / 源 EMA。

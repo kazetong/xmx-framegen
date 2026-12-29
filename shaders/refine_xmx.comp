@@ -1,0 +1,151 @@
+#version 460
+// XMX 精修：用 cooperative matrix（Xe2 上就是 XMX 矩阵单元）做
+// 「光流邻域 -> 平滑光流」的小矩阵乘。
+//
+// 形状与 Intel Arc 140V 实测能力一致：M=8, N=16, K=16, A/B=f16, C=f16
+//   A = 权重（8 x 16），来自 SSBO
+//   B = 邻域采样（16 x 16），im2col 展开：8 个邻域 tap x 2 通道（vx, vy）
+//   C = A * B（8 x 16），取第 0、1 行作为新的 vx/vy
+//
+// 吞吐优化（XMX 矩阵小、固定开销大）：
+//   每个 workgroup 处理 2 个相邻 16 像素 tile × 4 行，共 8 次 coopMatMulAdd；
+//   sA 权重只从 SSBO 载一次，im2col / barrier / coopMatLoad 开销摊薄 8 倍；
+//   tile0/tile1 是两条独立累加链，避免 XMX 流水线被串行依赖饿死
+//   （docs/PERF_XMX.md：1 条链 5.9 TFLOPS，4 条独立链 30 TFLOPS）；
+//   32 个 lane 全部参与写回（lane 0..15 -> tile0，16..31 -> tile1）。
+//
+// 注意：subgroup size 实测为 32，local_size_x 必须凑满 32 个 lane。
+
+#ifdef USE_COOPMAT
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32, local_size_y = 1) in;
+
+layout(binding = 3, rgba16f) uniform image2D uFlowIn;
+layout(binding = 4, rgba16f) uniform image2D uFlowOut;
+layout(binding = 5, std430) restrict readonly buffer Weights { float w[]; };
+
+layout(push_constant) uniform PC {
+  float t;
+  int use_flow;
+  int width;
+  int height;
+  float inv_width;
+  float inv_height;
+  int flow_div;
+  int pad;
+} pc;
+
+const int kM = 8;
+const int kN = 16;
+const int kK = 16;     // 8 个 3x3 邻域 tap x 2 通道
+const int kTaps = 8;
+const int kRows = 4;   // 每 workgroup 纵向处理的行数
+const int kTiles = 2;  // 每 workgroup 横向处理的 tile 数
+
+shared float16_t sA[kM * kK];
+shared float16_t sB[kTiles][kK * kN];
+shared float16_t sC[kTiles][kM * kN];
+shared float16_t sZero[kM * kN];
+
+// 从 uFlowIn 采一个 tap（半分辨率像素）
+float16_t loadTap(ivec2 sp, int ch) {
+  sp = clamp(sp, ivec2(0), ivec2((pc.width + pc.flow_div - 1) / pc.flow_div - 1,
+                                (pc.height + pc.flow_div - 1) / pc.flow_div - 1));
+  vec4 s = imageLoad(uFlowIn, sp);
+  return float16_t((ch == 0) ? s.x : s.y);
+}
+
+void main() {
+  ivec2 half_size = ivec2((pc.width + pc.flow_div - 1) / pc.flow_div,
+                          (pc.height + pc.flow_div - 1) / pc.flow_div);
+  int tile_x = int(gl_WorkGroupID.x) * (kTiles * kN);
+  int y0 = int(gl_WorkGroupID.y) * kRows;
+  if (y0 >= half_size.y) return;
+
+  int lid = int(gl_LocalInvocationIndex);
+
+  for (int i = lid; i < kM * kK; i += 32) sA[i] = float16_t(w[i]);
+  for (int i = lid; i < kM * kN; i += 32) sZero[i] = float16_t(0.0);
+
+#ifdef USE_COOPMAT
+  coopmat<float16_t, gl_ScopeSubgroup, kM, kK, gl_MatrixUseA> A;
+  coopmat<float16_t, gl_ScopeSubgroup, kK, kN, gl_MatrixUseB> B0;
+  coopmat<float16_t, gl_ScopeSubgroup, kK, kN, gl_MatrixUseB> B1;
+  coopmat<float16_t, gl_ScopeSubgroup, kM, kN, gl_MatrixUseAccumulator> C0;
+  coopmat<float16_t, gl_ScopeSubgroup, kM, kN, gl_MatrixUseAccumulator> C1;
+  coopMatLoad(A, sA, 0, kK, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+
+  for (int row = 0; row < kRows; ++row) {
+    int y = y0 + row;
+    if (y >= half_size.y) break;
+
+    // B：im2col，k = tap*2 + 通道（两个 tile 一起展开）
+    for (int i = lid; i < kK * kN; i += 32) {
+      int k = i / kN;
+      int n = i % kN;
+      if (k < kTaps * 2) {
+        int tap = k / 2;
+        int ch = k % 2;
+        // 邻域步长 1 个半分辨率像素：避免把运动边界抹开
+        ivec2 off = ivec2(tap % 3 - 1, tap / 3 - 1);
+        for (int t = 0; t < kTiles; ++t) {
+          int px = tile_x + t * kN + n;
+          float16_t v = float16_t(0.0);
+          if (px < half_size.x) {
+            v = loadTap(ivec2(px, y) + off, ch);
+          }
+          sB[t][k * kN + n] = v;
+        }
+      } else {
+        for (int t = 0; t < kTiles; ++t) sB[t][k * kN + n] = float16_t(0.0);
+      }
+    }
+
+    barrier();
+
+#ifdef USE_COOPMAT
+    coopMatLoad(B0, sB[0], 0, kN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(B1, sB[1], 0, kN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(C0, sZero, 0, kN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(C1, sZero, 0, kN, gl_CooperativeMatrixLayoutRowMajor);
+    C0 = coopMatMulAdd(A, B0, C0);   // 独立链 1
+    C1 = coopMatMulAdd(A, B1, C1);   // 独立链 2
+    coopMatStore(C0, sC[0], 0, kN, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(C1, sC[1], 0, kN, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    // 32 个 lane 全部写回：tile = lid / 16, col = lid % 16
+    int col = lid % kN;
+    int t = lid / kN;
+    int px = tile_x + t * kN + col;
+    if (px < half_size.x) {
+      vec2 result = vec2(float(sC[t][0 * kN + col]), float(sC[t][1 * kN + col]));
+      vec2 self = vec2(float(sC[t][2 * kN + col]), float(sC[t][3 * kN + col]));
+      imageStore(uFlowOut, ivec2(px, y), vec4(result, self));
+    }
+#else
+    // 非 cooperative matrix 的编译保险路径（本程序 XMX 关闭时不建该管线）
+    int col = lid % kN;
+    int t = lid / kN;
+    int px = tile_x + t * kN + col;
+    if (px < half_size.x) {
+      float vx = 0.0, vy = 0.0, sx = 0.0, sy = 0.0;
+      for (int k = 0; k < kK; ++k) {
+        float b = float(sB[t][k * kN + col]);
+        vx += w[0 * kK + k] * b;
+        vy += w[1 * kK + k] * b;
+        sx += w[2 * kK + k] * b;
+        sy += w[3 * kK + k] * b;
+      }
+      imageStore(uFlowOut, ivec2(px, y), vec4(vx, vy, sx, sy));
+    }
+#endif
+    // 行间 barrier：下一行要覆写 sB / sC，必须等所有 lane 读完本行的结果
+    barrier();
+  }
+}

@@ -1,0 +1,360 @@
+--- a/src/lowfps_cadence.h
++++ b/src/lowfps_cadence.h
+@@ -129,3 +129,24 @@
+ inline float LowfpsTAt(uint32_t i, float dt_ms, float D_ms, float t_base = 0.0f) {
+   return std::clamp(t_base + static_cast<float>(i) * LowfpsTStep(dt_ms, D_ms), 0.05f, 0.95f);
+ }
++
++// [pacing2x] 2x 节拍器的等待 / 下一次 due 决策（纯逻辑；Renderer::Pace2xBeforePresent 与
++//   --cadence-selftest 共用）。gap_ms = src_interval_ms / count（2x：pair 周期的一半）。
++//   now / due 为秒；due<=0 视为未初始化（=now）。
++//   now < due → wait_ms>0（等到 due）；now >= due → wait=0 且 late_ms>0（迟到不补 burst）。
++//   下一次 due 一律以「本次实际开始时刻 + gap」重算（不是旧 due + gap）→ 迟到不会连发。
++struct Pace2xStep {
++  double wait_ms = 0.0;
++  double late_ms = 0.0;
++};
++inline Pace2xStep Pace2xDecide(double now, double due, double gap_ms) {
++  Pace2xStep s{};
++  if (!(gap_ms > 0.0)) return s;
++  if (due <= 0.0) due = now;
++  if (now < due) s.wait_ms = (due - now) * 1000.0;
++  else s.late_ms = (now - due) * 1000.0;
++  return s;
++}
++inline double Pace2xNextDue(double actual_start, double gap_ms) {
++  return actual_start + gap_ms * 0.001;
++}
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1090,6 +1090,84 @@
+     for (int k = 0; k < 8; ++k)
+       check(c.Step(40.0, D, kMaxF) == 4, "25fps (cap4) must be 4 frames/pair (capped)");
+     fprintf(f, "[t] 25fps cap4 n=4 t=[0.2500, 0.5000, 0.7500] + real 1.0 (t_step=1/n)\n");
++  }
++
++  // ---- [pacing2x 2026-12-21] 2x 节拍器（present worker）纯逻辑仿真 ----
++  // 模型：45fps 源 → pair 每 22.222ms；每对 2 帧 gap=11.111ms；每次 vkQueuePresentKHR
++  // 阻塞到下一个 8.333ms vblank（与 live trace 的 blk/间隔同量级）。
++  {
++    const double pair_ms = 1000.0 / 45.0;
++    const double gap_ms = pair_ms / 2.0;
++    double due = 0.0, t = 0.0, last_start = -1.0, sum_iv = 0.0;
++    int n = 0, bad = 0;
++    double mn = 1e9, mx = 0.0;
++    for (int p = 0; p < 90; ++p) {
++      const double arr = p * pair_ms / 1000.0;
++      if (arr > t) t = arr;
++      for (int k = 0; k < 2; ++k) {
++        const Pace2xStep st = Pace2xDecide(t, due, gap_ms);
++        t += st.wait_ms / 1000.0;
++        const double start = t;
++        if (last_start >= 0.0) {
++          const double iv = (start - last_start) * 1000.0;
++          sum_iv += iv;
++          if (iv < mn) mn = iv;
++          if (iv > mx) mx = iv;
++          ++n;
++          if (std::fabs(iv - gap_ms) > 0.05) ++bad;
++        }
++        last_start = start;
++        due = Pace2xNextDue(start, gap_ms);
++        // FIFO：present 调用阻塞到下一个 vblank（8.333ms 网格）
++        t = (std::floor(t / 0.008333333333333 + 1e-9) + 1.0) * 0.008333333333333;
++      }
++    }
++    const double avg_iv = sum_iv / std::max(1, n);
++    fprintf(f, "[pacing2x] 45fps 2-frame x90 with vblank-quantized blocking: intervals n=%d avg=%.4f "
++               "min=%.3f max=%.3f bad=%d (gap %.4f) → out %.2f fps\n",
++            n, avg_iv, mn, mx, bad, gap_ms, 1000.0 / avg_iv);
++    check(bad == 0, "pacing2x: 45fps → all present starts spaced at gap 11.111ms (+-0.05)");
++    check(std::fabs(1000.0 / avg_iv - 90.0) < 0.05, "pacing2x: 45fps → 90.0 fps output");
++    // 60fps（gap=D=8.333）不退化：仍全 2 帧、间隔≈8.333
++    {
++      const double g60 = 1000.0 / 120.0;
++      double d2 = 0.0, t2 = 0.0, last2 = -1.0, sum2 = 0.0;
++      int n2 = 0, bad2 = 0;
++      for (int p = 0; p < 90; ++p) {
++        const double arr = p * (1000.0 / 60.0) / 1000.0;
++        if (arr > t2) t2 = arr;
++        for (int k = 0; k < 2; ++k) {
++          const Pace2xStep st = Pace2xDecide(t2, d2, g60);
++          t2 += st.wait_ms / 1000.0;
++          if (last2 >= 0.0) {
++            const double iv = (t2 - last2) * 1000.0;
++            sum2 += iv;
++            ++n2;
++            if (std::fabs(iv - g60) > 0.05) ++bad2;
++          }
++          last2 = t2;
++          d2 = Pace2xNextDue(t2, g60);
++          t2 = (std::floor(t2 / 0.008333333333333 + 1e-9) + 1.0) * 0.008333333333333;
++        }
++      }
++      fprintf(f, "[pacing2x] 60fps: intervals n=%d avg=%.4f bad=%d (expect %.4f)\n", n2,
++              sum2 / std::max(1, n2), bad2, g60);
++      check(bad2 == 0, "pacing2x: 60fps stays at 8.333ms (no regression)");
++    }
++    // 迟到（block 超过 gap）→ 立即 present 但不补 burst：下一张 due = 实际开始 + gap
++    {
++      const double g = 1000.0 / 90.0;
++      double due = Pace2xNextDue(0.0, g);  // 11.111ms
++      const Pace2xStep late = Pace2xDecide(0.024, due, g);
++      check(late.wait_ms == 0.0 && late.late_ms > 12.0 && late.late_ms < 14.0,
++            "pacing2x: late start (block>gap) → wait 0, late counted");
++      due = Pace2xNextDue(0.024, g);
++      const Pace2xStep nx = Pace2xDecide(0.0241, due, g);
++      check(nx.wait_ms > 10.8 && nx.wait_ms < 11.2,
++            "pacing2x: after late start next due = start+gap (no catch-up burst)");
++      fprintf(f, "[pacing2x] late 13ms → wait=%.2fms (next start at +%.2fms, gap %.3f)\n",
++              nx.wait_ms, nx.wait_ms + 0.1, g);
++    }
+   }
+ 
+   fprintf(f, "\n[selftest] %s (fails=%d)\n", fails == 0 ? "PASS" : "FAIL", fails);
+@@ -3592,8 +3670,9 @@
+         for (uint32_t ti = 1; ti <= frames - 1 && tl < (int)sizeof(tb) - 16; ++ti)
+           tl += snprintf(tb + tl, sizeof(tb) - tl, "%s%.4f", ti > 1 ? "," : "", LowfpsTAt(ti, dtf, Df));
+         if (frames <= 1) tb[0] = '\0';
+-        Logf("[lowfps-trace] dt=%.2f -> frames=%u (acc=%.3f, raw=%u, D=%.3f Hz=%d) t=[%s]",
+-             lowfps_dt_ms, frames, lowfps_cad.acc, lowfps_cad.last_raw_frames, Df, display_hz, tb);
++        Logf("[lowfps-trace] dt=%.2f -> frames=%u (acc=%.3f, raw=%u, D=%.3f Hz=%d) t=[%s] tnow=%.4f",
++             lowfps_dt_ms, frames, lowfps_cad.acc, lowfps_cad.last_raw_frames, Df, display_hz, tb,
++             NowSeconds());
+       }
+ 
+       bool gpu_stall = false;
+@@ -4103,6 +4182,10 @@
+                    ps.swwait_avg_ms, ps.swwait_max_ms, ps.swwait_n, ps.qwait_avg_ms, ps.qwait_n,
+                    ps.acq_avg_ms);
+             }
++            if (ps.p2x_n > 0) {
++              Logf("[pace2x] n=%u gap %.2f ms | 主动等 avg %.2f ms | 晚(>1ms) %u (avg %.2f ms)",
++                   ps.p2x_n, ps.p2x_gap_ms, ps.p2x_sleep_avg_ms, ps.p2x_late, ps.p2x_late_avg_ms);
++            }
+             // [present-stall] worker 的 vkQueuePresentKHR 阻塞 max > 阈值 → 标记复位
+             //   [lowfps-stability] srcgap grace 内不判；低帧时阈值按源帧间隔/frames 放宽。
+             if (stall_wd_on && !stall_reset_due && now >= stall_srcgap_until &&
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "shaders_gen.h"
+ #include "ifrnet_layers.h"
++#include "lowfps_cadence.h"
+ 
+ namespace {
+ 
+@@ -1847,6 +1848,16 @@
+   // worker 启动放在所有同步对象/管线建好之后、ready_ 之前：任何 RenderPair 都不会看到
+   // 半初始化的 worker。
+   if (present_worker_on_) PresentWorkerStart();
++  // [pacing2x] 2x 节拍器（只在 present worker + FIFO 下生效）：2 帧批的两张之间按
++  //   src_interval_ms_/2 均匀错开（≈ pair 周期 / 2），替代「两张几乎同时入队」的 burst。
++  //   XMX_PACE2X=0 回到 v11.10 行为；只节拍 count==2 的 2 帧批（3/4 帧的分数节拍批不动）。
++  pace2x_on_ = EnvFlag("XMX_PACE2X", true) && present_worker_on_ && present_mode_ == 0;
++  pace2x_due_ = 0.0;
++  p2x_n_ = p2x_late_ = 0;
++  p2x_gap_sum_ = p2x_sleep_sum_ = p2x_late_sum_ = 0.0;
++  Logf("[pacing2x] %s（XMX_PACE2X=%d, FIFO=%d, worker=%d；2 帧批内按 src_interval/2 均匀错开）",
++       pace2x_on_ ? "开启" : "关闭", pace2x_on_ ? 1 : 0, present_mode_ == 0 ? 1 : 0,
++       present_worker_on_ ? 1 : 0);
+ 
+   // 画质 A1–A3 已固化开启（A5 已删）。
+   Logf("[quality] A1 ringclamp=1 A2 mask_reweight=1 A3 static_exit=1（固定开启）");
+@@ -2379,7 +2390,8 @@
+ // [pace] 包一层 vkQueuePresentKHR：记录每次 present 的提交时刻（QPC 秒）与调用阻塞时长。
+ //   间隔样本 = 本次 present 开始时刻 − 上次 present 开始时刻；同一对的两次 present 也各记一次
+ //   （burst 会表现为 <4ms 桶 + 下一对之前的 10–40ms 桶），FIFO 队列里的 wait 体现为 blk。
+-VkResult Renderer::QueuePresentRecorded(const VkPresentInfoKHR* pi, bool from_worker) {
++VkResult Renderer::QueuePresentRecorded(const VkPresentInfoKHR* pi, bool from_worker,
++                                        uint64_t job_seq, uint32_t job_frame, uint32_t job_count) {
+   const double t0 = NowSeconds();
+   VkResult pr;
+   if (present_queue_on_) {
+@@ -2392,14 +2404,23 @@
+     pr = vkQueuePresentKHR(queue_, pi);
+   }
+   const double t1 = NowSeconds();
++  double dt_ms = 0.0;
+   {
+     std::lock_guard<std::mutex> pl(pace_mu_);
+     if (pace_last_present_qpc_ > 0.0) {
+-      const double dt_ms = (t0 - pace_last_present_qpc_) * 1000.0;
++      dt_ms = (t0 - pace_last_present_qpc_) * 1000.0;
+       if (dt_ms > 0.0 && dt_ms < 60000.0) pace_intervals_ms_.push_back(dt_ms);
+     }
+     pace_last_present_qpc_ = t0;
+     (from_worker ? pace_wblk_ms_ : pace_blk_ms_).push_back((t1 - t0) * 1000.0);
++  }
++  // [pacing2x] 逐帧 trace（别开：每次 present 一行+flush 会扰动）。t0=present 调用开始 QPC 秒，
++  //   t1=返回；dt=与上次 t0 的差 ms；w=1 表示 worker 线程；seq/k/cnt = 入队序号 / 批内第几张 / 批大小。
++  static const bool p2x_trace = EnvFlag("XMX_PACE2X_TRACE", false);
++  if (p2x_trace) {
++    Logf("[p2x] t0=%.6f t1=%.6f dt=%.3f blk=%.3f w=%d seq=%llu k=%u cnt=%u",
++         t0, t1, dt_ms, (t1 - t0) * 1000.0, from_worker ? 1 : 0,
++         static_cast<unsigned long long>(job_seq), job_frame, job_count);
+   }
+   return pr;
+ }
+@@ -2487,6 +2508,16 @@
+   pace_wblk_ms_.clear();
+   pace_qwait_ms_.clear();
+   pace_swwait_ms_.clear();
++  // [pacing2x] 2x 节拍器窗统计
++  out->p2x_n = p2x_n_;
++  if (p2x_n_ > 0) {
++    out->p2x_gap_ms = p2x_gap_sum_ / static_cast<double>(p2x_n_);
++    out->p2x_sleep_avg_ms = p2x_sleep_sum_ / static_cast<double>(p2x_n_);
++  }
++  out->p2x_late = p2x_late_;
++  if (p2x_late_ > 0) out->p2x_late_avg_ms = p2x_late_sum_ / static_cast<double>(p2x_late_);
++  p2x_n_ = p2x_late_ = 0;
++  p2x_gap_sum_ = p2x_sleep_sum_ = p2x_late_sum_ = 0.0;
+   return out->acq_n > 0 || out->n > 0 || out->blk_n > 0 || out->wblk_n > 0 || out->qwait_n > 0;
+ }
+ 
+@@ -2532,6 +2563,7 @@
+   PresentJob job;
+   job.slot = slot;
+   job.count = count;
++  job.seq = ++present_job_seq_;
+   for (uint32_t i = 0; i < count; ++i) {
+     job.idx[i] = idx[i];
+     job.sems[i] = sems[i];
+@@ -2540,8 +2572,51 @@
+     std::lock_guard<std::mutex> lk(present_mu_);
+     present_jobs_.push_back(job);
+   }
++  {
++    static const bool p2x_trace = EnvFlag("XMX_PACE2X_TRACE", false);
++    if (p2x_trace) {
++      Logf("[p2x-job] t=%.6f seq=%llu count=%u slot=%u", NowSeconds(),
++           static_cast<unsigned long long>(job.seq), count, slot);
++    }
++  }
+   present_cv_.notify_one();
+   return true;
++}
++
++// [pacing2x] 2x 节拍的 present 前等待：维护 pace2x_due_（上一张实际开始时刻 + gap）。
++//   gap = src_interval_ms_ / count（count==2 → pair 周期的一半；默认只对 2 帧批生效）。
++//   若 worker 被 FIFO 阻塞导致开始晚了：不补发 burst —— 下一张的 due 用本次实际开始重算，
++//   所以间隔 = max(gap, 阻塞时间)，不会出现 8.3 + 25 的块。
++void Renderer::Pace2xBeforePresent(uint32_t frame, uint32_t count) {
++  if (!pace2x_on_ || count != 2) return;
++  const double gap_ms = 0.5 * static_cast<double>(src_interval_ms_);
++  if (!(gap_ms >= 3.0 && gap_ms <= 60.0)) return;  // 数据不可信（未 set_timing）→ 不节拍
++  const double t_enter = NowSeconds();
++  const Pace2xStep st = Pace2xDecide(t_enter, pace2x_due_, gap_ms);
++  double slept_ms = 0.0;
++  if (st.wait_ms > 0.0) {
++    for (;;) {
++      const double left = pace2x_due_ - NowSeconds();
++      if (left <= 0.0) break;
++      if (left > 0.0015) Sleep(1);
++      else Sleep(0);
++    }
++    slept_ms = (NowSeconds() - t_enter) * 1000.0;
++  }
++  const double t_start = NowSeconds();
++  const double late_ms = st.late_ms;
++  pace2x_due_ = Pace2xNextDue(t_start, gap_ms);  // 下一张：本次实际开始 + gap（不补 burst）
++  {
++    std::lock_guard<std::mutex> pl(pace_mu_);
++    ++p2x_n_;
++    p2x_gap_sum_ += gap_ms;
++    p2x_sleep_sum_ += slept_ms;
++    if (late_ms > 1.0) {
++      ++p2x_late_;
++      p2x_late_sum_ += late_ms;
++    }
++  }
++  (void)frame;
+ }
+ 
+ void Renderer::PresentWorkerStart() {
+@@ -2590,13 +2665,14 @@
+     }
+     VkResult err = VK_SUCCESS;
+     for (uint32_t i = 0; i < job.count; ++i) {
++      Pace2xBeforePresent(i, job.count);
+       VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+       pi.waitSemaphoreCount = 1;
+       pi.pWaitSemaphores = &job.sems[i];
+       pi.swapchainCount = 1;
+       pi.pSwapchains = &swapchain_;
+       pi.pImageIndices = &job.idx[i];
+-      const VkResult pr = QueuePresentRecorded(&pi, true);
++      const VkResult pr = QueuePresentRecorded(&pi, true, job.seq, i, job.count);
+       if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) { err = pr; break; }
+     }
+     if (err != VK_SUCCESS) {
+@@ -3770,6 +3846,9 @@
+   for (auto& d : present_worker_done_) d.store(false);
+   present_worker_failed_.store(false);
+   present_worker_err_.store(0);
++  pace2x_due_ = 0.0;
++  p2x_n_ = p2x_late_ = 0;
++  p2x_gap_sum_ = p2x_sleep_sum_ = p2x_late_sum_ = 0.0;
+   pending_present_ = false;
+   pending_present_sem_ = VK_NULL_HANDLE;
+   pending_present_image_ = 0;
+--- a/src/vk_renderer.h
++++ b/src/vk_renderer.h
+@@ -139,6 +139,12 @@
+     // present 阻塞会转移到 acquire 上，必须能和 present 阻塞一起看。
+     uint32_t acq_n = 0;
+     double acq_avg_ms = 0.0, acq_max_ms = 0.0;
++    // [pacing2x] 2x 节拍器：n=被调度的 present 数；gap=src_interval/2 均值；
++    //   sleep=每张平均主动等到的时长；late=开始时刻晚于 due 超过 1ms 的次数/均值。
++    uint32_t p2x_n = 0;
++    double p2x_gap_ms = 0.0, p2x_sleep_avg_ms = 0.0;
++    uint32_t p2x_late = 0;
++    double p2x_late_avg_ms = 0.0;
+   };
+   bool take_present_pace(PresentPaceStats* out);
+   // NPU 每 2s 的异步流水线统计快照（读数并清零）：
+@@ -242,7 +248,10 @@
+   bool PresentSwapImages(const uint32_t* idx, const VkSemaphore* signal_sems, uint32_t count,
+                          uint32_t slot);
+   // [pace] 包一层 vkQueuePresentKHR：记录提交 QPC 时刻（算间隔直方图）与调用阻塞时长
+-  VkResult QueuePresentRecorded(const VkPresentInfoKHR* pi, bool from_worker = false);
++  // [pacing2x] 追加 job 序号/帧序（仅 XMX_PACE2X_TRACE 的逐帧 trace 用）
++  VkResult QueuePresentRecorded(const VkPresentInfoKHR* pi, bool from_worker = false,
++                                uint64_t job_seq = 0, uint32_t job_frame = 0,
++                                uint32_t job_count = 0);
+   bool RecordPresentCommands(uint32_t slot, const uint32_t* idx, uint32_t frames,
+                              const PushConstants& pc, float t_base, float t_step);
+   void WaitPresentSlot(uint32_t slot);
+@@ -258,13 +267,17 @@
+   struct PresentJob {
+     uint32_t slot = 0;
+     uint32_t count = 0;
++    uint64_t seq = 0;  // [pacing2x] 入队序号（trace 诊断）
+     uint32_t idx[kMaxPresentFrames] = {};
+     VkSemaphore sems[kMaxPresentFrames] = {};
+   };
++  uint64_t present_job_seq_ = 0;  // [pacing2x] EnqueuePresentJob 的单调序号
+   void PresentWorkerStart();
+   void PresentWorkerStop();  // 排空所有已入队 job 后 join；Shutdown/重建前必调
+   void PresentWorkerLoop();
+   bool EnqueuePresentJob(uint32_t slot, const uint32_t* idx, const VkSemaphore* sems, uint32_t count);
++  // [pacing2x] 2x 节拍：2 帧批的两张 present 之间按 src_interval_ms_/2 均匀错开（只对 count==2）
++  void Pace2xBeforePresent(uint32_t frame, uint32_t count);
+   std::unique_lock<std::mutex> LockQueueTracked();
+   VkResult QueueSubmitLocked(const VkSubmitInfo* si, VkFence fence);
+   void MarkPresentPending(uint32_t slot);
+@@ -472,6 +485,12 @@
+   uint32_t npu_defer_count_ = 0;
+   // ---- [present-worker] 状态 ----
+   bool present_worker_on_ = false;
++  // ---- [pacing2x] 2x 节拍器状态（worker 线程独占；on 在 Init 里按 env 设）----
++  bool pace2x_on_ = false;
++  double pace2x_due_ = 0.0;  // 下一张 present 的目标开始时刻（QPC 秒）；0=未初始化
++  uint32_t p2x_n_ = 0;
++  uint32_t p2x_late_ = 0;
++  double p2x_gap_sum_ = 0.0, p2x_sleep_sum_ = 0.0, p2x_late_sum_ = 0.0;
+   std::thread present_thread_;
+   bool present_thread_running_ = false;
+   std::mutex present_mu_;              // 保护 present_jobs_ / present_stop_

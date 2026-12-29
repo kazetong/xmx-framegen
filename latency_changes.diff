@@ -1,0 +1,209 @@
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -2125,9 +2125,9 @@
+   npu_acc_epoch_ms_ += epoch_ms;
+   ++npu_epoch_n_;
+ 
+-  // 7) 逐帧 present：前面的帧立刻 present，最后一帧留给下一次 RenderPair 开头（原逻辑）
+-  const uint32_t direct = frames > 1 ? frames - 1 : 1;
+-  for (uint32_t i = 0; i < direct; ++i) {
++  // 7) 延迟优化：本对 frames 张一次 present 完——不再把最后一帧留给下一次 RenderPair 开头
++  //    （那会让末帧多等约 1 对 ≈16.7ms）。顺序不变：合成帧先、真实帧最后。
++  for (uint32_t i = 0; i < frames; ++i) {
+     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+     pi.waitSemaphoreCount = 1;
+     pi.pWaitSemaphores = &signal_sems[i];
+@@ -2143,11 +2143,6 @@
+       Logf("[vk] present 失败: %s", vk_result_name(pr));
+       return false;
+     }
+-  }
+-  if (frames > 1) {
+-    pending_present_ = true;
+-    pending_present_sem_ = signal_sems[frames - 1];
+-    pending_present_image_ = idx[frames - 1];
+   }
+ 
+   // 8) 统计 + 出队
+@@ -2171,6 +2166,7 @@
+   last_acquire_ms_ = static_cast<float>(acq_ms);
+   last_present_ms_ = static_cast<float>((NowSeconds() - tF0) * 1000.0);
+   last_wait_ms_ = 0.0f;
++  npu_last_finished_slot_ = static_cast<int>(slot);  // [lat]
+   return true;
+ }
+ 
+@@ -2228,9 +2224,29 @@
+   pc.net_t = t0_synth;  // interp 按 t/net_t 缩放流（3x/4x 多合成帧）
+   if (!StartNpuPair(frames, slot, pc, t_step, synth_t_base_)) return false;
+ 
+-  // 3) 在途达到 depth 才 Finish 最老的一对（depth=3：CB1 提交后隔 2 次调用才 wait）
+-  if (npu_q_n_ > npu_async_depth_ - 1) {
+-    if (!FinishOneNpuPair()) return false;
++  // 3) 动态早 Finish（延迟优化）：
++  //    - 最老 pending 的 CB1 fence 已 signaled（vkGetFenceStatus，非阻塞）→ 立刻 Finish：
++  //      快时有效 depth=2（只隔 1 对 ≈16.7ms slack，比 depth=3 少 1 对延迟）；
++  //    - 否则 pending 数 > depth-1 仍按原逻辑兜底 Finish（忙时 depth=3，不掉吞吐）。
++  {
++    static const bool no_early = std::getenv("XMX_NPU_NO_EARLY") != nullptr;  // A/B：关掉动态早 Finish
++    const uint32_t oldest = npu_q_[npu_q_head_];
++    const bool early = !no_early && npu_q_n_ > 0 && fence_pending_[oldest] &&
++                       vkGetFenceStatus(device_, fence_[oldest]) == VK_SUCCESS;
++    if (early || npu_q_n_ > npu_async_depth_ - 1) {
++      if (!FinishOneNpuPair()) return false;
++    }
++    // 3b) Finish 之后再补一次「早 Finish」：Finish 本身要 3–8ms（infer 3.3ms + CB2/提交），这段时间里
++    //     下一个 pending（1 对前提交的 CB1）往往已经 signaled → 再 Finish 一对，把 pending 从 2 吃回 1
++    //     （有效 depth=2：age 33.3→16.7ms）。实测：Start 后立刻查往往还差几 ms（depth=2 实验 wait 5–8ms），
++    //     所以只在 Start 处查会永远回不到 Q=1；这里多给一个检查点。
++    if (!no_early) {
++      while (npu_q_n_ > 1) {
++        const uint32_t o2 = npu_q_[npu_q_head_];
++        if (!fence_pending_[o2] || vkGetFenceStatus(device_, fence_[o2]) != VK_SUCCESS) break;
++        if (!FinishOneNpuPair()) return false;
++      }
++    }
+   }
+ 
+   last_gpu_ms_ = static_cast<float>((NowSeconds() - tEntry) * 1000.0);
+@@ -2246,6 +2262,7 @@
+   if (frames > kMaxPresentFrames) frames = kMaxPresentFrames;
+   if (!have_prev_) frames = 1;  // 首帧没有上一帧可插
+   const bool want_synth = frames > 1;
++  npu_last_finished_slot_ = -1;  // [lat] 每次 RenderPair 重置；FinishOneNpuPair 里置位
+   const bool npu_path = want_synth && ifnet_active_ && ifnet_npu_;  // 本帧走 NPU 桥（同步 MVP）
+ 
+   // ---- NPU 异步流水线：合成帧走 Start/Finish 双阶段；单帧先收尾 pending 再走原单帧路径 ----
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -23,6 +23,14 @@
+ #include <vector>
+ 
+ namespace {
++
++// [lat] 用：QPC 当前时间换算成 100ns 单位（与 WGC SystemRelativeTime 同时基）
++double QpcNow100ns() {
++  LARGE_INTEGER f, c;
++  QueryPerformanceFrequency(&f);
++  QueryPerformanceCounter(&c);
++  return double(c.QuadPart) * 1e7 / double(f.QuadPart);
++}
+ 
+ // MinGW 的头文件不一定声明 SetProcessDpiAwarenessContext，
+ // 用 GetProcAddress 动态取，顺便兼容老系统。
+@@ -844,6 +852,9 @@
+   uint32_t nFenceGrab = 0, nFenceRender = 0;
+   uint32_t loopCount = 0;
+   uint64_t lastTimeouts = 0, lastNoFrame = 0;
++  // [lat] 延迟打点：WGC 源帧 SystemRelativeTime → 本对 RenderPair 返回（present 已发出）
++  double lat_sum = 0.0, lat_max = 0.0;
++  uint32_t lat_n = 0;
+   float last_flow = 0, last_refine = 0, last_render = 0;
+   float disp_fence = 0, disp_copy = 0, disp_render = 0, disp_grab = 0;
+   uint64_t disp_to = 0, disp_nf = 0;
+@@ -1053,6 +1064,20 @@
+           if (!renderer.Init(cfg)) {
+             Logf("[main] 渲染器重建失败，退出");
+             break;
++          }
++        } else if (capture.zero_copy()) {
++          // [lat] WGC 源帧时间戳（SystemRelativeTime）→ 本次 RenderPair 返回（present 已发出）
++          // 关键：要用「本次 RenderPair 真正 Finish/呈现的那一对」的槽（npu async 下是 2 次调用前的 r，
++          // 不是当前 r！）→ renderer.last_npu_finished_slot()（FinishOneNpuPair 设；非 async/无 Finish 为 -1）。
++          const int fslot = renderer.last_npu_finished_slot();
++          const INT64 st = (fslot >= 0) ? capture.wgc_src_time((int)frame_tex[fslot]) : 0;
++          if (st > 0) {
++            const double lat = (QpcNow100ns() - double(st)) / 10000.0;
++            if (lat > 0.0 && lat < 1000.0) {
++              lat_sum += lat;
++              if (lat > lat_max) lat_max = lat;
++              ++lat_n;
++            }
+           }
+         }
+       }
+@@ -1116,6 +1141,13 @@
+           Logf("[perf] 光流 %.2f ms | XMX %.2f ms | 合成 %.2f ms | 合计 %.2f ms", fms, rms, pms,
+                fms + rms + pms);
+         }
++        if (lat_n > 0) {
++          Logf("[lat] 源帧→present 平均 %.2f ms / 最大 %.2f ms (n=%u；WGC SystemRelativeTime→RenderPair 返回)",
++               lat_sum / lat_n, lat_max, lat_n);
++          lat_sum = 0.0;
++          lat_max = 0.0;
++          lat_n = 0;
++        }
+         if (loopCount > 0) {
+           const double n = double(loopCount);
+           disp_fence = float(sumFence * 1000.0 / n);
+--- a/src/wgc_capture.h
++++ b/src/wgc_capture.h
+@@ -43,6 +43,9 @@
+   // WGC 帧自带的时间戳 -> 源窗口实际出帧间隔（与我们的轮询频率无关）
+   double source_frame_ms() const { return src_frame_ms_; }
+   double source_fps() const { return src_fps_; }
++  // 零拷贝：某池纹理最近一帧的 SystemRelativeTime（100ns 单位，QPC 时基）；
++  // 用于 [lat] 打点：源帧时间戳 → present 的延迟。
++  INT64 src_time(int idx) const { return (idx >= 0 && idx < tex_count_) ? src_time_[idx] : 0; }
+ 
+  private:
+   void* item_ = nullptr;     // IGraphicsCaptureItem*
+@@ -72,4 +75,5 @@
+   double src_frame_ms_ = 0.0;
+   double src_fps_ = 0.0;
+   INT64 last_src_time_ = 0;
++  INT64 src_time_[kMaxTex] = {};
+ };
+--- a/src/wgc_capture.cpp
++++ b/src/wgc_capture.cpp
+@@ -629,10 +629,12 @@
+     }
+     surf->Release();
+   }
+-  // 源帧时间戳（100ns）→ 源窗口出帧率
++  // 源帧时间戳（100ns）→ 源窗口出帧率；同时记到池纹理下标上（[lat] 用）
++  INT64 frame_st = 0;
+   {
+     INT64 st = 0;
+     if (SUCCEEDED(frame->get_SystemRelativeTime(&st)) && st > 0) {
++      frame_st = st;
+       if (last_src_time_ > 0 && st > last_src_time_) {
+         const double dt_ms = double(st - last_src_time_) / 10000.0;
+         if (dt_ms > 0.5 && dt_ms < 500.0) {
+@@ -662,6 +664,7 @@
+   }
+   if (frame_[idx]) ReleaseTexture(idx);
+   frame_[idx] = frame;
++  src_time_[idx] = frame_st;
+   auto* q = static_cast<ID3D12CommandQueue*>(queue_);
+   auto* f = static_cast<ID3D12Fence*>(fence_);
+   ++fence_val_;
+--- a/src/capture.h
++++ b/src/capture.h
+@@ -42,6 +42,8 @@
+   // WGC 源窗口实际出帧率（由帧时间戳算出；DDA 模式返回 0）
+   double source_fps() const { return wgc_mode_ ? wgc_.source_fps() : 0.0; }
+   double source_frame_ms() const { return wgc_mode_ ? wgc_.source_frame_ms() : 0.0; }
++  // 零拷贝 WGC：池纹理 idx 最近一帧的 SystemRelativeTime（100ns，QPC 时基）；DDA 返回 0
++  INT64 wgc_src_time(int idx) const { return wgc_mode_ ? wgc_.src_time(idx) : 0; }
+   // DXGI 上报的「自上次采集以来累积了多少源帧」
+   uint32_t last_accumulated_frames() const { return last_accumulated_; }
+   // 诊断计数：采集尝试次数 / 拿到新画面的次数 / 等拷贝落地的总毫秒数
+--- a/config.ini
++++ b/config.ini
+@@ -11,5 +11,5 @@
+ copy=1
+ capture=dda
+ present=fifo
+-lag=3
++lag=2
+ bench=0
+--- a/release/config.ini
++++ b/release/config.ini
+@@ -11,5 +11,5 @@
+ copy=1
+ capture=wgc
+ present=fifo
+-lag=3
++lag=2
+ window=RESIDENT EVIL

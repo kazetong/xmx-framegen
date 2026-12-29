@@ -1,0 +1,186 @@
+--- xmx-framegen/src/main.cpp
++++ xmx-framegen-onex/src/main.cpp
+@@ -1930,11 +1930,65 @@
+   return fails == 0 ? 0 : 1;
+ }
+ 
++// ---- [onex-1x] 1x 原生直通判定（主循环与 --onex-selftest 共用；不碰 GPU/窗口）----
++// 覆盖「持续性 1x 选择」：手动 1x（托盘/hotkey/--mult 1）+ XMX_FPS_GUARD_FORCE=1 强制 guard，
++// 以及与 v11.3 已有的 level2 退避共用同一原生直通状态机；fg=0 时主循环本来就不采集/渲染。
++static bool OnexWantNativeBypass(bool fgOn, int forceMult, int guardForce, int backoffLevel) {
++  return fgOn && (forceMult == 1 || guardForce == 1 || backoffLevel == 2);
++}
++
++static int RunOnexSelfTest(int argc, wchar_t** argv) {
++  std::wstring outPath;
++  for (int i = 1; i < argc; ++i) {
++    if (wcscmp(argv[i], L"--onex-selftest-out") == 0 && i + 1 < argc) outPath = argv[++i];
++  }
++  if (outPath.empty()) {
++    wchar_t buf[MAX_PATH]{};
++    GetModuleFileNameW(nullptr, buf, MAX_PATH);
++    std::wstring p(buf);
++    const size_t sl = p.find_last_of(L'\\');
++    outPath = (sl == std::wstring::npos ? std::wstring(L".") : p.substr(0, sl)) +
++              L"\\onex_selftest.txt";
++  }
++  FILE* f = nullptr;
++  if (_wfopen_s(&f, outPath.c_str(), L"w") != 0 || !f) return 2;
++  struct Case { bool fg; int mult; int gf; int lvl; bool want; const char* name; };
++  const Case cases[] = {
++      {true, 0, -1, 0, false, "auto 2x (normal overlay path)"},
++      {true, 2, -1, 0, false, "manual 2x (normal overlay path)"},
++      {true, 3, -1, 0, false, "manual 3x (normal overlay path)"},
++      {true, 4, -1, 0, false, "manual 4x (normal overlay path)"},
++      {true, 1, -1, 0, true, "manual 1x -> native bypass"},
++      {true, 0, 1, 0, true, "XMX_FPS_GUARD_FORCE=1 -> native bypass"},
++      {true, 2, 1, 0, true, "guard force + mult 2 -> native bypass"},
++      {true, 2, -1, 2, true, "backoff level2 -> native bypass (v11.3)"},
++      {true, 0, -1, 2, true, "backoff level2 autos -> native bypass"},
++      {true, 0, -1, 1, false, "backoff level1 2x probe -> overlay"},
++      {true, 4, -1, 0, false, "manual 4x not hijacked by bypass"},
++      {true, 0, 0, 0, false, "guard explicitly off"},
++      {false, 1, 1, 2, false, "fg=0 idle -> no bypass state machine"},
++  };
++  int fails = 0;
++  for (const Case& c : cases) {
++    const bool got = OnexWantNativeBypass(c.fg, c.mult, c.gf, c.lvl);
++    const bool ok = got == c.want;
++    if (!ok) ++fails;
++    fprintf(f, "[onex-selftest] %s fg=%d mult=%d guard_force=%d backoff=%d -> %s (expect %d) | %s\n",
++            ok ? "OK  " : "FAIL", c.fg ? 1 : 0, c.mult, c.gf, c.lvl, got ? "native" : "overlay",
++            c.want ? 1 : 0, c.name);
++  }
++  fprintf(f, "\n[onex-selftest] %s (cases=%zu fails=%d)\n", fails == 0 ? "PASS" : "FAIL",
++          sizeof(cases) / sizeof(cases[0]), fails);
++  fclose(f);
++  return fails == 0 ? 0 : 1;
++}
++
+ static int RunApp(int argc, wchar_t** argv) {
+   // [lowfps-cadence] 离线数值自测：在单实例锁/窗口之前处理（可与正在运行的实例并存）。
+   for (int i = 1; i < argc; ++i) {
+     if (wcscmp(argv[i], L"--cadence-selftest") == 0) return RunCadenceSelfTest(argc, argv);
+     if (wcscmp(argv[i], L"--lowfps-selftest") == 0) return RunLowfpsSelfTest(argc, argv);
++    if (wcscmp(argv[i], L"--onex-selftest") == 0) return RunOnexSelfTest(argc, argv);
+   }
+   // 提高系统定时器精度到 1ms：默认 15.6ms 粒度会让 Sleep(1) 实际睡 15.6ms，
+   // 采集循环因此被压到 60 次/秒以下，在游戏里会漏帧（表现为“只采到 20 帧”）。
+@@ -3191,6 +3245,8 @@
+       lowfps_win_dt_sum = 0.0;
+       last_rendered_src_ts = 0;
+       last_rendered_slot = -1;
++      // [onex-1x] toggle 时强制下一轮重新判定原生直通（若 1x 仍被选中，须再次隐藏 overlay）。
++      nativeBypassActive = false;
+       ShowWindow(hwnd, (g_fg_on && !g_hide_overlay) ? SW_SHOWNOACTIVATE : SW_HIDE);
+       Logf("[main] 插帧 %s", g_fg_on ? "开启" : "关闭（覆盖层已隐藏，走原生画面）");
+       SaveConfig();
+@@ -3314,17 +3370,35 @@
+       }
+     }
+ 
+-    // ================= [re9-degrade v11.3] GPU 饱和退避 = 真·原生直出 =================
++    // ================= [re9-degrade v11.3 + onex-1x] 原生直出 =================
+     // v11.2 的 level2 是「1x 经 overlay 重呈」：实测 52–58fps、p90 19–25ms，源 56–60 → 掉 5–10%
+     // 且间隔抖动，用户体感「掉到 1x 很卡」反而比原生差。现在 level2 直接隐藏 overlay、停
+     // Grab/RenderPair/present，让游戏自己上屏（= F 关闭的「走原生画面」路径，但不改 g_fg_on/config）。
+     // hold 到期 → 恢复 overlay 做「短探测」：给一对 2x，pair_wall>25ms 立刻 ProbeFailNow 回原生
+     // （hold 继续 2.5→5→10→20s 指数升级）；整窗判据仍作兜底。
+-    if (g_fg_on && gov.backoff_level == 2) {
++    //
++    // [onex-1x 2026-12-21] 同一个坑还在「手动 1x」「XMX_FPS_GUARD_FORCE=1」路径上：guard=on 的
++    // auto=1 分支虽然算出 frames=1，但 main 仍走旧单帧 overlay 路径（WGC grab → 全屏
++    // interp.frag(use_flow=0, uCur) → 独立 swapchain FIFO → DWM 再合成）。installed 217474–218120
++    // 现场（RE9, GPU-bound, guard_force=1）：源窗口 42.6–60 摆，out 53.5 vs 源 49.9；drain 只丢
++    // 11 帧/3 次、present 0.2ms、worker阻塞<2ms → 不是 present 卡住、也没丢帧，而是 overlay 全屏
++    // 重呈 + DWM 合成的 GPU 税把游戏源帧率从原生 60 拖到 ~50，再叠加 1x 的转发延迟/错相 = 卡+闪。
++    // 1x 的语义就是「不插帧/直通」：与 level2 共用原生直出状态机（隐藏 overlay、停 Grab/RenderPair/
++    // present，让游戏自己上屏）。仅覆盖持续性选择（手动 1x / guard_force）；真·低帧 guard(<12fps)
++    // 仍走旧 overlay 路径（它的退出依赖源 EMA 回升，停抓时测不到）。
++    const bool onexNativeBypass = (g_force_mult == 1) || (pacing.guard_force == 1);
++    const bool backoffBypass = g_fg_on && gov.backoff_level == 2;
++    const bool wantNativeBypass =
++        OnexWantNativeBypass(g_fg_on, g_force_mult, pacing.guard_force, gov.backoff_level);
++    if (wantNativeBypass) {
+       const double tn = NowSeconds();
+       if (!nativeBypassActive) {
+         nativeBypassActive = true;
+         const int pendingFreed = release_pending_frames();
++        // 在途 NPU 对（CB1 已提交、尚未 Finish/present）在直通期间不会被收尾 → 进入时直接丢弃。
++        // 不丢的话，退出直通后的首个 TryRetirePresent 可能撞上 NpuSlotPending 槽自旋 1s → 误重建
++        // （lag=1 时首个 r 恰好躲开 pending 槽，lag=2/buffered 即中招）。
++        renderer.AbortNpuPendingForBypass();
+         renderer.ResetHistory();
+         prev_hold_tex = -1;
+         ShowWindow(hwnd, SW_HIDE);
+@@ -3336,13 +3410,15 @@
+         //   进入 level2 已经是更强的处置，旧标记作废；否则 depth 1→3 之前会白等 37.5s。
+         stall_reset_due = false;
+         stall_cooldown_until = 0.0;
+-        Logf("[re9-degrade] 进入原生直通：level2 退避 → 隐藏 overlay，停 Grab/RenderPair/present（归还 pending %d，在途 rel=%d，hold 剩 %.1fs）",
++        Logf("[native-bypass] 进入原生直通：%s%s%s → 隐藏 overlay，停 Grab/RenderPair/present（归还 pending %d，在途 rel=%d，hold 剩 %.1fs）",
++             backoffBypass ? "level2 退避" : "",
++             onexNativeBypass ? (g_force_mult == 1 ? " 手动1x" : " guard1x") : "",
++             (onexNativeBypass && pacing.guard_force == 1) ? "(XMX_FPS_GUARD_FORCE=1)" : "",
+              pendingFreed, rel_n, gov.BackoffLeft(tn));
+       }
+-      pause_housekeeping(tn);  // 只回收在途 present 的 WGC 纹理（/auto_tick）；无渲染不产生新 rel
+-      if (tn >= gov.backoff_until) {
+-        nativeBypassActive = false;
+-        if (!g_hide_overlay) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++      bool stillBypass = true;
++      if (backoffBypass && tn >= gov.backoff_until) {
++        // hold 到期：进入 2x 短探测。若 onex 仍要求 1x → 继续直通（backoff 状态推进到 level1）。
+         focus_reset_runtime(tn, /*keep_gpu_backoff=*/true);
+         gov.BeginProbe(tn);
+         stall_win_t0 = 0.0;
+@@ -3352,8 +3428,15 @@
+         lastFocusLogT = 0.0;
+         Logf("[re9-degrade] 原生直通结束 → 2x 短探测（pair>%.0f ms 立刻退回；hold 探测失败=%d）",
+              re9ShortProbeMs, gov.backoff_probe_fails);
+-        // 继续走本轮正常采集/渲染
+-      } else {
++        stillBypass = onexNativeBypass;
++        if (!stillBypass) {
++          nativeBypassActive = false;
++          if (!g_hide_overlay) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++          // 继续走本轮正常采集/渲染
++        }
++      }
++      if (stillBypass) {
++        pause_housekeeping(tn);  // 只回收在途 present 的 WGC 纹理（/auto_tick）；无渲染不产生新 rel
+         if (tn - last_stats > 0.5) {
+           last_stats = tn;
+           update_stats(0.0);
+@@ -3362,10 +3445,18 @@
+         continue;
+       }
+     } else if (nativeBypassActive) {
+-      // 退避被外部 Reset / 失焦 / toggle 清掉 → 把 overlay 恢复回来
++      // 1x 选择被改回倍率 / 退避被外部 Reset / 失焦 / toggle 清掉 → 把 overlay 恢复回来
++      const double tn = NowSeconds();
+       nativeBypassActive = false;
++      focus_reset_runtime(tn, /*keep_gpu_backoff=*/true);
++      stall_reset_due = false;
++      stall_win_t0 = 0.0;
++      stall_win_n = 0;
++      stall_win_ignore_until = tn + 2.0;
++      stall_grace_until = tn + 1.5;
+       if (g_fg_on && !g_hide_overlay) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+-      Logf("[re9-degrade] 原生直通退出（backoff_level=%d）", gov.backoff_level);
++      Logf("[native-bypass] 原生直通退出（backoff_level=%d mult=%d guard_force=%d）",
++           gov.backoff_level, g_force_mult, pacing.guard_force);
+     }
+ 
+     // ================= [present-stall] 呈现阻塞看门狗 =================
+--- xmx-framegen/src/vk_renderer.h
++++ xmx-framegen-onex/src/vk_renderer.h
+@@ -163,6 +163,8 @@
+   void set_t_mode(int m) { t_mode_ = m; }
+   // 开关切换后清掉历史帧，避免用很久以前的 prev 做插值
+   void ResetHistory() { have_prev_ = false; prev_direct_active_ = false; }
++  // [onex-1x] 原生直通进入时丢弃未 Finish 的 NPU 对（public 包装；实现走私有 AbortNpuPending）。
++  void AbortNpuPendingForBypass() { AbortNpuPending(); }
+   // 动态 t：合成帧时间位置 = synth_t_base + 显示节拍相对源帧间隔的相位
+   void set_timing(float src_interval_ms, float display_interval_ms) {
+     if (src_interval_ms > 1.0f) src_interval_ms_ = src_interval_ms;

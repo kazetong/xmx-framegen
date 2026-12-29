@@ -1,0 +1,82 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// IFRNet 前处理（3 个 mode，3 次 dispatch）：
+//   mode 0：均值 reduce——对 uPrev/uCur 双线性下采样到网络输入网格（NW×NH），
+//            每像素把 6 个 (2图 × RGB) 值按 16bit 定点 round(tex*65535) 累加进 aux；
+//            workgroup 内先 shared 归约，每通道每 workgroup 只做一次全局 atomicAdd
+//   mode 1：均值 finalize（1 个 workgroup）：6 通道总累加 / (6*NP*65535) → 单一标量均值，
+//            存 16bit 定点 ×65536（acc[6..8] 写同一个值，保持 interp 读取布局不变）
+//   mode 2：特征物化——两图下采样、减标量 mean，写 img0_feat/img1_feat（3ch f16 @ NW×NH）
+// 与参考 models/IFRNet.py:164 一致：mean_ 是对 2 帧×3 通道×H×W 全部求平均的单一标量。
+// 采样用 texture()（全分辨率 → 网格缩放的双线性）。
+
+layout(local_size_x = 32, local_size_y = 1) in;
+
+layout(binding = 0) uniform sampler2D uPrev;   // 全分辨率（纹理坐标采样）
+layout(binding = 1) uniform sampler2D uCur;
+layout(binding = 6, std430) restrict buffer Tensors { float16_t tbuf[]; };
+layout(binding = 7, std430) restrict buffer Aux {
+  uint acc[12];    // [0..5] 整数累加（img0.rgb, img1.rgb，×65535 量化），[6..8] 最终标量 mean×65536
+} aux;
+
+layout(push_constant) uniform PC {
+  ivec4 a0;   // mode, NW, NH, img0_off
+  ivec4 a1;   // img1_off, src_w, src_h, pad
+} pc;
+
+shared uint sAcc[6];
+
+void main() {
+  const int mode = pc.a0.x;
+  const int NW = pc.a0.y;
+  const int NH = pc.a0.z;
+  const int npix = NW * NH;
+
+  if (mode == 1) {
+    // finalize：1 个 workgroup。参考 inference 的 mean_ 是 6 通道 × 全空间的一个标量。
+    // total 最大 6*7168*65535 = 2.8e9 < 2^32，uint 安全；float 精度足够（相对 1e-7）。
+    // 存 16bit 定点 ×65536，读取端再 /65536。
+    if (gl_GlobalInvocationID.x == 0) {
+      uint total = aux.acc[0] + aux.acc[1] + aux.acc[2] + aux.acc[3] + aux.acc[4] + aux.acc[5];
+      uint m = uint(round(float(total) * 65536.0 / (6.0 * float(npix) * 65535.0)));
+      aux.acc[6] = m; aux.acc[7] = m; aux.acc[8] = m;
+    }
+    return;
+  }
+
+  // mode 0/2：每 lane 一个网格像素
+  const int idx = int(gl_GlobalInvocationID.x);
+  const int lid = int(gl_LocalInvocationIndex);
+  const bool inRange = idx < npix;
+  const vec2 uv = (vec2(idx % NW, idx / NW) + 0.5) / vec2(NW, NH);
+
+  if (mode == 0) {
+    // 先在 workgroup 内用 shared 归约，再每通道只做一次全局 atomicAdd：
+    // 原来 7168 个像素对同一地址 atomicAdd，串行化开销很大。
+    if (lid < 6) sAcc[lid] = 0u;
+    barrier();
+    if (inRange) {
+      ivec3 p = ivec3(round(texture(uPrev, uv).rgb * 65535.0));
+      ivec3 c = ivec3(round(texture(uCur, uv).rgb * 65535.0));
+      atomicAdd(sAcc[0], uint(p.r)); atomicAdd(sAcc[1], uint(p.g)); atomicAdd(sAcc[2], uint(p.b));
+      atomicAdd(sAcc[3], uint(c.r)); atomicAdd(sAcc[4], uint(c.g)); atomicAdd(sAcc[5], uint(c.b));
+    }
+    barrier();
+    if (lid < 6) atomicAdd(aux.acc[lid], sAcc[lid]);
+    return;
+  }
+
+  if (!inRange) return;
+
+  // mode 2：特征物化（减 mean）
+  const float m = float(aux.acc[6]) / 65536.0;
+  const vec3 mean = vec3(m);
+  vec3 p = texture(uPrev, uv).rgb - mean;
+  vec3 c = texture(uCur, uv).rgb - mean;
+  tbuf[pc.a0.w + idx * 3 + 0] = float16_t(p.r);
+  tbuf[pc.a0.w + idx * 3 + 1] = float16_t(p.g);
+  tbuf[pc.a0.w + idx * 3 + 2] = float16_t(p.b);
+  tbuf[pc.a1.x + idx * 3 + 0] = float16_t(c.r);
+  tbuf[pc.a1.x + idx * 3 + 1] = float16_t(c.g);
+  tbuf[pc.a1.x + idx * 3 + 2] = float16_t(c.b);
+}

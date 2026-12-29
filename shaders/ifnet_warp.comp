@@ -1,0 +1,101 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// IFRNet decoder 前处理 + 流累加（每 decoder 1~2 次 dispatch，一个 workgroup = 一像素）。
+//
+// mode 0（dec4 拼接）：cat[f0_4(96), f1_4(96), embt(1)] → 193ch @ 7×4
+// mode 1（dec3/2/1 拼接）：cat[ft(Cft), f0_warp(Cf), f1_warp(Cf), flow0(2), flow1(2)]
+//   warp = 双线性 align_corners=True、border clamp、像素单位流（IFRNet utils.warp 语义）
+//   f0_warp(p) = f0(clamp(p + flow0(p)))；流源 = push 传入的张量（raw out4 流或累加 upf）
+// mode 2（流累加上采样）：upf_cur @ 2W×2H = out_cur[0:4] + 2 * resize2x(out_prev_flow[0:4] @ W×H)
+//   resize2x = bilinear align_corners=False：src = (o+0.5)/2 - 0.5
+layout(local_size_x = 32, local_size_y = 1) in;
+
+layout(binding = 6, std430) restrict buffer Tensors { float16_t tbuf[]; };
+
+layout(push_constant) uniform PCW {
+  ivec4 a0;   // mode, W, H, dst_off
+  ivec4 a1;   // ft_off, ft_per, f0_off, f0_per
+  ivec4 a2;   // f1_off, f1_per, flow_off（mode1 流源/mode2 out_cur）, per
+  ivec4 a3;   // mode2: prev_flow_off, prev_flow_per；mode1: Cft, Cf
+  float embt; // mode 0 时间位置
+} pc;
+
+// f16 张量 4 通道双线性采样（像素坐标，border clamp）
+vec4 sample4(int off, int per, int W, int H, vec2 pos) {
+  pos = clamp(pos, vec2(0.0), vec2(W - 1.0, H - 1.0));
+  ivec2 p0 = ivec2(pos);
+  ivec2 p1 = min(p0 + ivec2(1), ivec2(W - 1, H - 1));
+  vec2 f = pos - vec2(p0);
+  int i00 = p0.y * W + p0.x, i10 = p0.y * W + p1.x;
+  int i01 = p1.y * W + p0.x, i11 = p1.y * W + p1.x;
+  vec4 v;
+  for (int c = 0; c < 4; ++c) {
+    v[c] = mix(mix(float(tbuf[off + i00 * per + c]), float(tbuf[off + i10 * per + c]), f.x),
+               mix(float(tbuf[off + i01 * per + c]), float(tbuf[off + i11 * per + c]), f.x), f.y);
+  }
+  return v;
+}
+
+void main() {
+  const int mode = pc.a0.x;
+  const int W = pc.a0.y;
+  const int H = pc.a0.z;
+  const int idx = int(gl_GlobalInvocationID.x);
+  if (idx >= W * H) return;
+  const ivec2 p = ivec2(idx % W, idx / W);
+
+  if (mode == 0) {
+    // dec4: cat[f0_4(96), f1_4(96), embt] = 193
+    const int C = 96;
+    for (int c = 0; c < C; ++c) {
+      tbuf[pc.a0.w + idx * 193 + c] = float16_t(float(tbuf[pc.a1.z + idx * pc.a1.w + c]));
+      tbuf[pc.a0.w + idx * 193 + C + c] = float16_t(float(tbuf[pc.a2.x + idx * pc.a2.y + c]));
+    }
+    tbuf[pc.a0.w + idx * 193 + 2 * C] = float16_t(pc.embt);
+    return;
+  }
+
+  if (mode == 1) {
+    const int Cft = pc.a3.x;
+    const int Cf = pc.a3.y;
+    const int Ctot = Cft + 2 * Cf + 4;
+    // 流（4ch：flow0.xy, flow1.xy）
+    vec4 fl = sample4(pc.a2.z, pc.a2.w, W, H, vec2(p));
+    // warp 特征
+    for (int c = 0; c < Cf; c += 4) {
+      // 注意 + c：sample4 每次只读 off 起的 4 个通道，不 +c 会把通道 0..3 重复 Cf/4 次。
+      vec4 fw = sample4(pc.a1.z + c, pc.a1.w, W, H, vec2(p) + fl.xy);
+      vec4 gw = sample4(pc.a2.x + c, pc.a2.y, W, H, vec2(p) + fl.zw);
+      for (int j = 0; j < 4 && c + j < Cf; ++j) {
+        tbuf[pc.a0.w + idx * Ctot + Cft + c + j] = float16_t(fw[j]);
+        tbuf[pc.a0.w + idx * Ctot + Cft + Cf + c + j] = float16_t(gw[j]);
+      }
+    }
+    // ft 直拷
+    for (int c = 0; c < Cft; ++c) {
+      tbuf[pc.a0.w + idx * Ctot + c] = float16_t(float(tbuf[pc.a1.x + idx * pc.a1.y + c]));
+    }
+    // 流拼进 cat（位置在特征之后）
+    tbuf[pc.a0.w + idx * Ctot + Cft + 2 * Cf + 0] = float16_t(fl.x);
+    tbuf[pc.a0.w + idx * Ctot + Cft + 2 * Cf + 1] = float16_t(fl.y);
+    tbuf[pc.a0.w + idx * Ctot + Cft + 2 * Cf + 2] = float16_t(fl.z);
+    tbuf[pc.a0.w + idx * Ctot + Cft + 2 * Cf + 3] = float16_t(fl.w);
+    return;
+  }
+
+  // mode 2：upf_cur[4] @ 2W×2H = out_cur[0:4] + 2*resize2x(prev_flow[0:4] @ W/2×H/2)
+  // 进入 mode 2 时 W,H 是输出尺寸；prev_flow 的 per 任意（可为 76ch 的 out4 取 [0:4] 窗口）
+  {
+    const int oW = pc.a2.z;   // out_cur 偏移（@ W×H, per = pc.a2.w）
+    const int pW = W / 2, pH = H / 2;
+    vec2 pos = (vec2(p) + 0.5) * 0.5 - 0.5;
+    vec4 pv = sample4(pc.a3.x, pc.a3.y, pW, pH, pos);   // prev_flow 前 4 通道
+    vec4 ov = vec4(float(tbuf[oW + idx * pc.a2.w + 0]), float(tbuf[oW + idx * pc.a2.w + 1]),
+                   float(tbuf[oW + idx * pc.a2.w + 2]), float(tbuf[oW + idx * pc.a2.w + 3]));
+    vec4 res = ov + 2.0 * pv;
+    tbuf[pc.a0.w + idx * 4 + 0] = float16_t(res.x);
+    tbuf[pc.a0.w + idx * 4 + 1] = float16_t(res.y);
+    tbuf[pc.a0.w + idx * 4 + 2] = float16_t(res.z);
+    tbuf[pc.a0.w + idx * 4 + 3] = float16_t(res.w);
+  }
+}

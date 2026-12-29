@@ -1,0 +1,62 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// IFRNet 输出头：读 decoder1 的 ConvTranspose 输出（8ch @ NW×NH）+ up_flow_2（4ch @ NW/2×NH/2），
+// 产出两张 rgba16f 图（网络输入网格分辨率）：
+//   图 F（binding 3 的 ifnet 流图）：xy = flow0（imgt→img0 方向），zw = flow1
+//   图 M（binding 8 的 mask 图）：x = mask（sigmoid），yzw = 残差 res
+// 流幅度换算：网络网格像素 → 全分辨率像素（x × src_w/NW, y × src_h/NH）
+// flow 语义（IFRNet inference）：
+//   flow0 = dec1_out[0:2] + 2*resize2x(up_flow_2.f0)，flow1 同
+//   mask = sigmoid(dec1_out[4])，res = dec1_out[5:8]
+layout(local_size_x = 32, local_size_y = 1) in;
+
+layout(binding = 6, std430) restrict readonly buffer Tensors { float16_t tbuf[]; };
+layout(binding = 3, rgba16f) uniform image2D uFlowOut;   // 图 F（流）
+layout(binding = 4, rgba16f) uniform image2D uMaskOut;   // 图 M（mask + res）
+
+layout(push_constant) uniform PCO {
+  ivec4 a0;   // out1_off(8ch), out1_per, upf2_off(4ch), pad
+  ivec4 a1;   // NW, NH, src_w, src_h
+} pc;
+
+// 4ch 流双线性（align_corners=False 的 2x 上采样：src = (o+0.5)/2 - 0.5）
+vec4 sampleFlow4(int off, int W, int H, vec2 pos) {
+  pos = clamp(pos, vec2(0.0), vec2(W - 1.0, H - 1.0));
+  ivec2 p0 = ivec2(pos);
+  ivec2 p1 = min(p0 + ivec2(1), ivec2(W - 1, H - 1));
+  vec2 f = pos - vec2(p0);
+  vec4 v;
+  for (int c = 0; c < 4; ++c) {
+    v[c] = mix(mix(float(tbuf[off + (p0.y * W + p0.x) * 4 + c]),
+                   float(tbuf[off + (p0.y * W + p1.x) * 4 + c]), f.x),
+               mix(float(tbuf[off + (p1.y * W + p0.x) * 4 + c]),
+                   float(tbuf[off + (p1.y * W + p1.x) * 4 + c]), f.x), f.y);
+  }
+  return v;
+}
+
+void main() {
+  const int NW = pc.a1.x;
+  const int NH = pc.a1.y;
+  const int idx = int(gl_GlobalInvocationID.x);
+  if (idx >= NW * NH) return;
+  const ivec2 p = ivec2(idx % NW, idx / NW);
+
+  const int o = pc.a0.x + idx * pc.a0.y;
+  vec4 out1 = vec4(float(tbuf[o + 0]), float(tbuf[o + 1]), float(tbuf[o + 2]), float(tbuf[o + 3]));
+  vec4 tail = vec4(float(tbuf[o + 4]), float(tbuf[o + 5]), float(tbuf[o + 6]), float(tbuf[o + 7]));
+
+  // flow = out1[0:4] + 2*resize2x(up_flow_2 @ NW/2×NH/2)
+  vec2 pos = (vec2(p) + 0.5) * 0.5 - 0.5;
+  vec4 upf = sampleFlow4(pc.a0.z, NW / 2, NH / 2, pos);
+  vec4 flow = out1 + 2.0 * upf;
+
+  // 流幅度换算到全分辨率像素
+  const float sx = float(pc.a1.z) / float(NW);
+  const float sy = float(pc.a1.w) / float(NH);
+  flow *= vec4(sx, sy, sx, sy);
+
+  imageStore(uFlowOut, p, vec4(flow.x, flow.y, flow.z, flow.w));
+  imageStore(uMaskOut, p,
+             vec4(1.0 / (1.0 + exp(-tail.x)), tail.y, tail.z, tail.w));
+}

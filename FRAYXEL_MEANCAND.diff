@@ -1,0 +1,65 @@
+--- xmx-framegen/shaders/interp.frag
++++ xmx-framegen-fraymean/shaders/interp.frag
+@@ -7,6 +7,11 @@
+ //   1) 静止区域直接透传当前帧（HUD/文字/UI 不会被混合，避免发虚）
+ //   2) 大位移时把权重压向当前帧（快速运动下中间帧本就不可信，宁可少插不糊）
+ //   3) 前后向一致性加权（遮挡/新露出区域更信当前帧）
++//
++// [XMX_MEANCAND] Frayxel 均值候选回退（pad==2，默认开）：
++//   小位移（两向流都 <0.5px）但两帧确有差异的 A3 早退像素，原先直接输出 cur（t=1 那一帧），
++//   在 t=.5 等于把中间帧偷换成后帧；改为输出同位置时间均值候选 (1-t)*prev(p)+t*cur(p)
++//   （t=.5 即 (A+B)/2）。diff<=0.003 的真静止像素仍透传 cur（避免 TAA 抖动/发虚）。
+ //
+ // 采样优化：
+ //   静止像素早退（HUD 屏占比常 > 50%，省 3 次采样）；
+@@ -29,6 +34,7 @@
+   float inv_height;
+   int flow_div;
+   int pad;   // 0=无XMX块匹配 1=XMX块匹配 2=IFRNet
++  int mean_cand;  // [XMX_MEANCAND] 1=小位移早退走均值候选（默认 1；=0 回旧 cur 早退）
+   // 画质 A1–A3 已固化在下面的 pad==2 分支里（A5 mask_sharp 从未启用，已删除）。
+ } pc;
+ 
+@@ -67,7 +73,17 @@
+       vec3 prevHere = texelFetch(uPrev, clamp(p, ivec2(0), maxp), 0).rgb;
+       float diff = length(cur - prevHere);
+       float flowPx = max(length(fl.xy * fk.x), length(fl.zw * fk.y));
+-      if (diff <= 0.003 || flowPx < 0.5) {
++      if (diff <= 0.003) {
++        outColor = vec4(cur, 1.0);
++        return;
++      }
++      if (flowPx < 0.5) {
++        // [XMX_MEANCAND] 小位移早退：t=.5 时用同位置均值 (prev+cur)/2 替代 cur，t 任意时
++        // 用时间线性混合 (1-t)*prev(p)+t*cur(p)（匀速线性运动下它就是正确的中间帧）。
++        if (pc.mean_cand != 0) {
++          outColor = vec4(mix(prevHere, cur, tt), 1.0);
++          return;
++        }
+         outColor = vec4(cur, 1.0);
+         return;
+       }
+--- xmx-framegen/src/vk_renderer.h
++++ xmx-framegen-fraymean/src/vk_renderer.h
+@@ -29,6 +29,7 @@
+   float inv_height;
+   int32_t flow_div;
+   int32_t pad;
++  int32_t mean_cand; // [XMX_MEANCAND] 1=小位移早退走同位置时间均值候选（默认 1；=0 回旧 cur 早退）
+   // 画质 A1–A3（抗振铃 clamp / mask odds 按 t 重加权 / 静态早退）已固化在 interp.frag 里。
+   // net_t（shader 从未读取）与 A5 mask_sharp 已删除。
+ };
+--- xmx-framegen/src/vk_renderer.cpp
++++ xmx-framegen-fraymean/src/vk_renderer.cpp
+@@ -2652,6 +2652,11 @@
+   pc.inv_width = 1.0f / static_cast<float>(width_);
+   pc.inv_height = 1.0f / static_cast<float>(height_);
+   pc.flow_div = static_cast<int32_t>(kFlowDiv);
++  // [XMX_MEANCAND] Frayxel 均值候选：A3 小位移早退（flowPx<0.5、diff>0.003）不再直接输出
++  // cur，而是同位置时间均值 (1-t)*prev(p)+t*cur(p)（t=.5 = (A+B)/2）；默认开，=0 回旧行为。
++  // 仿真（176x96 17 cases）：14/17 正收益、3 个不变、0 个变差，均值 +1.95 dB whole。
++  static const bool mean_cand_on = EnvFlag("XMX_MEANCAND", true);
++  pc.mean_cand = mean_cand_on ? 1 : 0;
+   return pc;
+ }
+ 

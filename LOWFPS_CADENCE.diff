@@ -1,0 +1,891 @@
+--- a/src/lowfps_cadence.h
++++ b/src/lowfps_cadence.h
+@@ -0,0 +1,102 @@
++// lowfps_cadence.h — 低帧自适应分数节拍（task-50 / lowfps-cadence）
++//
++// 问题：源帧低于显示刷新率的一半时（如 120Hz 下 25fps），旧逻辑把每对固定成 2x/4x
++//       （round(120/src) 再 clamp 1..4）→ 输出 <120fps；每源帧只填 2~4 个 vsync，
++//       剩下的显示槽空掉 → 节奏「诡异」+ 偶尔掉输出帧。60fps 时 2x=120 正好满。
++//
++// 办法（Bresenham 分数累计器）：按「本对实际源间隔 dt」与显示间隔 D=1000/display_hz：
++//     acc += dt / D;  n = floor(acc);  acc -= n;   n = clamp(n, 2, kMaxPresentFrames)
++//   平均 n = dt/D → 输出 ≈ display_hz（120fps）。
++//     60fps → 2（与旧行为逐项相同）
++//     50fps → 2/3 交替（平均 2.4）
++//     45fps → 2/3；40fps → 3；30fps → 4；25fps → 4/5（平均 4.8）；20fps → 6
++//     15–19fps → 封顶 6（18fps→108fps、15fps→90fps；kMaxPresentFrames=6，swapchain 8 张
++//     图下 acquire 8/8 会死锁——见 vk_renderer.h 注释）
++//   高刷新源（dt/D < 1.5，即源 > ~80fps）仍用旧四舍五入规则（可 1x 直通，不硬补成 2x）。
++//   丢帧/跨度大（本对 dt=33ms 而非 16.7ms）→ 自动多补（n=4）把空掉的显示槽填上。
++//
++// t 序列对齐显示槽：t_i = i * D / dt（i=1..n-1），真实帧 t=1。
++//   （Renderer::RecordPresentCommands 的 t = t_base + (i+1)*t_step；低帧自适应路径
++//     main 设 t_base=0 且 set_timing(dt, D) → t_step = D/dt。若被 max_frames 截顶
++//     （dt/D > n，如 15fps→6），则 t_step = 1/n → t_i = i/n 均分整个源间隔，避免
++//     最后一步从 i*D/dt 猛跳到 1。）
++//
++// 这个头是纯逻辑（不依赖 Windows/Vulkan），main.cpp 与 --cadence-selftest 共用，
++// 也便于离线数值验证。env XMX_LOWFPS_AUTO=0 → main 完全走旧逻辑（不调用本类）。
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++struct LowfpsCadence {
++  static constexpr uint32_t kMinFrames = 2;  // 低帧段最少 2x（60fps→2 与旧行为一致）
++  double acc = 0.0;                          // Bresenham 余数，始终 [0,1)
++  uint32_t last_frames = 0;                  // 上一次 Step 的 n（clamp 后）
++  uint32_t last_raw_frames = 0;              // 上一次 floor(acc)（clamp 前；日志/验证用）
++  double last_dt_ms = 0.0;                   // 上一次 Step 的 dt
++  double last_ratio = 0.0;                   // 上一次 dt/D
++  bool last_hi_fps = false;                  // 上一次走了高刷新源旧规则
++  bool last_capped = false;                  // 上一次被 max_frames 截顶（源 < 15fps）
++
++  void Reset() {
++    acc = 0.0;
++    last_frames = 0;
++    last_raw_frames = 0;
++    last_dt_ms = 0.0;
++    last_ratio = 0.0;
++    last_hi_fps = false;
++    last_capped = false;
++  }
++
++  // dt_ms: 本对实际源间隔（WGC SystemRelativeTime 差；无效时用源间隔 EMA 兜底）
++  // D_ms:  显示间隔 = 1000 / display_hz
++  // 返回：本对要呈现的帧数 n（n-1 张合成 + 1 张真实帧）。
++  uint32_t Step(double dt_ms, double D_ms, uint32_t max_frames) {
++    last_dt_ms = dt_ms;
++    if (!(dt_ms > 0.0) || !(D_ms > 0.0) || max_frames < kMinFrames) {
++      last_frames = kMinFrames;
++      last_raw_frames = kMinFrames;
++      last_ratio = 0.0;
++      last_hi_fps = false;
++      last_capped = false;
++      return last_frames;
++    }
++    const double ratio = dt_ms / D_ms;
++    last_ratio = ratio;
++    last_capped = false;
++    if (ratio < 1.5) {
++      // 高刷新源（>~80fps）：沿用旧逻辑的四舍五入（可 1x），不做低帧补帧。
++      last_hi_fps = true;
++      uint32_t n = static_cast<uint32_t>(std::floor(ratio + 0.5));
++      n = std::clamp(n, 1u, 4u);
++      last_raw_frames = n;
++      last_frames = n;
++      acc = 0.0;
++      return n;
++    }
++    last_hi_fps = false;
++    double a = acc + ratio;
++    // 1e-9：抵消 0.2+4.8=4.999999999999999 这类浮点边界（25fps 第 5 对 → 5 而不是 4）。
++    // 比值只是「略小于整数」（时间戳量化，如 33.3333ms/8.3333ms=3.999996）时余数会自动补回。
++    uint32_t raw = static_cast<uint32_t>(std::floor(a + 1e-9));
++    last_raw_frames = raw;
++    uint32_t n = std::clamp(raw, kMinFrames, max_frames);
++    last_capped = raw > max_frames;
++    // 只有被 clamp 时（raw<2 或 raw>max）余数才会越界；bound 到 [0,1) 防漂移。
++    a -= static_cast<double>(n);
++    acc = std::clamp(a, 0.0, 0.999999);
++    last_frames = n;
++    return n;
++  }
++};
++
++// 低帧自适应路径的 t 序列（对齐显示槽）：t_i = i * D / dt，i=1..n-1；真实帧 t=1。
++// 与 Renderer::RecordPresentCommands 完全同式（t_base + float(i+1)*t_step，
++// t_base=0、t_step=D/dt）——用同样的 float 运算，离线/自测可逐位对照。
++inline float LowfpsTStep(float dt_ms, float D_ms) {
++  return (dt_ms > 1.0f && D_ms > 0.1f) ? (D_ms / dt_ms) : 1.0f;
++}
++inline float LowfpsTAt(uint32_t i, float dt_ms, float D_ms, float t_base = 0.0f) {
++  return std::clamp(t_base + static_cast<float>(i) * LowfpsTStep(dt_ms, D_ms), 0.05f, 0.95f);
++}
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -8,6 +8,7 @@
+ #include "capture.h"
+ #include "stats_window.h"
+ #include "vk_renderer.h"
++#include "lowfps_cadence.h"  // [lowfps-cadence] 低帧自适应分数节拍（纯逻辑；--cadence-selftest 共用）
+ 
+ #include <d3d11.h>
+ #include <dxgi1_2.h>
+@@ -379,9 +380,12 @@
+ static bool g_layered = true;
+ static bool g_wda = true;
+ static bool g_hide_overlay = false;
+-// [opt-pacing] 低帧保护滞回阈值（固定）：源 EMA < LO 直通 1x，>= HI 恢复。
+-static constexpr double kGuardLo = 15.0;
+-static constexpr double kGuardHi = 18.5;
++// [lowfps-cadence] 低帧保护（Vela 式滞回）默认**关**：源 15–20fps 现在由分数节拍补帧（4/5/6 张），
++//   不该再被 guard 切回 1x 把输出砍半（MHW 会话：guard ON 14 窗 median 18fps；13 分钟 toggle 66 次）。
++//   仍可 XMX_FPS_GUARD=1 打开做极端兜底：阈值 15/18.5 → 8/12（滞回宽 4fps），且必须连续 2s 才切。
++static constexpr double kGuardLo = 8.0;
++static constexpr double kGuardHi = 12.0;
++static constexpr double kGuardHoldSec = 2.0;
+ // [present-opt] 覆盖层窗口样式：v9 默认 alpha=255 不透明（DWM 不再每帧全屏 blend，
+ // OPT_PRESENT.md：DWM GPU 7.1–7.7% → 1.7–1.9%）；WGC 采集不受影响，点击穿透/命中自检不变。
+ //   XMX_OVERLAY_ALPHA=254   回滚旧 v8 行为（仅此一个回滚开关；按值解析）
+@@ -685,7 +689,209 @@
+   }
+ }
+ 
++// ---- [lowfps-cadence] 离线数值自测：--cadence-selftest [--cadence-selftest-out <txt>] ----------
++// 不建窗口 / 不碰 GPU / 不占单实例锁：验证分数节拍 frames 序列与 t 序列（与 Renderer 同式）。
++// 输出 UTF-8 文本（默认 exe 旁 cadence_selftest.txt）；返回码 0=全部断言通过，1=有断言失败。
++static int RunCadenceSelfTest(int argc, wchar_t** argv) {
++  std::wstring outPath;
++  for (int i = 1; i < argc; ++i) {
++    if (wcscmp(argv[i], L"--cadence-selftest-out") == 0 && i + 1 < argc) outPath = argv[++i];
++  }
++  if (outPath.empty()) {
++    wchar_t buf[MAX_PATH]{};
++    GetModuleFileNameW(nullptr, buf, MAX_PATH);
++    std::wstring p(buf);
++    const size_t sl = p.find_last_of(L'\\');
++    outPath = (sl == std::wstring::npos ? std::wstring(L".") : p.substr(0, sl)) +
++              L"\\cadence_selftest.txt";
++  }
++  FILE* f = nullptr;
++  if (_wfopen_s(&f, outPath.c_str(), L"w") != 0 || !f) return 2;
++  const double D = 1000.0 / 120.0;  // 120Hz 显示间隔
++  const uint32_t kMaxF = Renderer::kMaxPresentFrames;
++  int fails = 0;
++  auto check = [&](bool ok, const char* what) {
++    if (!ok) {
++      ++fails;
++      fprintf(f, "FAIL: %s\n", what);
++    }
++  };
++
++  fprintf(f, "[selftest] lowfps cadence: display=120Hz D=%.4f ms max_frames=%u min_frames=%u\n", D,
++          kMaxF, LowfpsCadence::kMinFrames);
++  fprintf(f, "[selftest] formula: acc+=dt/D; raw=floor(acc); n=clamp(raw,2,%u); acc-=n; "
++             "t_i=i*D/dt (i=1..n-1), real frame t=1\n\n",
++          kMaxF);
++
++  // ---- 固定源间隔：frames 序列（120 对；平均倍率 × 帧率 ≈ 输出 fps） ----
++  auto run_const = [&](double fps, double dt, int pairs) {
++    LowfpsCadence c;
++    uint32_t hist[16] = {};
++    uint32_t ns[256] = {};
++    double sum = 0.0;
++    for (int i = 0; i < pairs; ++i) {
++      const uint32_t n = c.Step(dt, D, kMaxF);
++      ns[i] = n;
++      ++hist[n < 16 ? n : 15];
++      sum += n;
++    }
++    const double avg = sum / pairs;
++    fprintf(f, "[const] src=%6.2f fps dt=%7.4f ms x%3d -> avg n=%.4f -> out=%.2f fps | n:",
++            fps, dt, pairs, avg, fps * avg);
++    for (uint32_t k = 1; k < 16; ++k)
++      if (hist[k]) fprintf(f, " %ux%u", k, hist[k]);
++    fprintf(f, " | first12:");
++    for (int i = 0; i < 12 && i < pairs; ++i) fprintf(f, " %u", ns[i]);
++    fprintf(f, "\n");
++    return avg;
++  };
++  {
++    const double a60 = run_const(60.0, 1000.0 / 60.0, 120);
++    check(a60 == 2.0, "60fps must be exactly 2 frames/pair (all pairs)");
++    const double a50 = run_const(50.0, 20.0, 120);
++    check(a50 > 2.39 && a50 < 2.41, "50fps avg ~2.4 (2/3 alternating)");
++    const double a45 = run_const(45.0, 1000.0 / 45.0, 120);
++    check(a45 > 2.65 && a45 < 2.68, "45fps avg ~2.667 (2/3)");
++    const double a40 = run_const(40.0, 25.0, 120);
++    check(a40 == 3.0, "40fps must be exactly 3 frames/pair");
++    const double a333 = run_const(33.333, 30.0, 120);
++    check(a333 > 3.58 && a333 < 3.61, "33.3fps avg ~3.6 (3/4)");
++    const double a30 = run_const(30.0, 1000.0 / 30.0, 120);
++    check(a30 == 4.0, "30fps must be exactly 4 frames/pair");
++    const double a25 = run_const(25.0, 40.0, 120);
++    check(a25 > 4.78 && a25 < 4.82, "25fps avg ~4.8 (4/5 alternating)");
++    const double a20 = run_const(20.0, 50.0, 120);
++    check(a20 == 6.0, "20fps must be exactly 6 frames/pair");
++    const double a18 = run_const(18.0, 1000.0 / 18.0, 120);
++    check(a18 == 6.0, "18fps capped at 6 frames/pair (108fps)");
++    const double a15 = run_const(15.0, 1000.0 / 15.0, 120);
++    check(a15 == 6.0, "15fps capped at 6 frames/pair (90fps)");
++    const double a12 = run_const(12.0, 1000.0 / 12.0, 120);
++    check(a12 == 6.0, "12fps capped at 6 frames/pair (72fps output)");
++    const double a70 = run_const(70.0, 1000.0 / 70.0, 120);
++    check(a70 == 2.0, "70fps high-refresh rule -> 2x (old rounding)");
++    const double a90 = run_const(90.0, 1000.0 / 90.0, 120);
++    check(a90 == 1.0, "90fps high-refresh rule -> 1x passthrough (old rounding)");
++  }
++
++  // ---- 抖动 / drain 跨度：60fps 抖动仍全 2；丢一帧（dt=2T）自动补到 4 ----
++  {
++    LowfpsCadence c;
++    uint32_t h[16] = {};
++    for (int i = 0; i < 90; ++i) ++h[c.Step((i % 3 == 0) ? 16.5 : (i % 3 == 1) ? 16.7 : 16.9, D, kMaxF)];
++    fprintf(f, "[jitter] 60fps dt={16.5,16.7,16.9}x30 -> n:");
++    for (uint32_t k = 1; k < 16; ++k)
++      if (h[k]) fprintf(f, " %ux%u", k, h[k]);
++    fprintf(f, "\n");
++    check(h[2] == 90, "60fps jitter (+-0.2ms) must stay 2 frames/pair");
++  }
++  auto run_seq = [&](const char* label, const double* dts, int n, uint32_t* out) -> void {
++    LowfpsCadence c;
++    fprintf(f, "[seq] %s -> n:", label);
++    for (int i = 0; i < n; ++i) {
++      out[i] = c.Step(dts[i], D, kMaxF);
++      fprintf(f, " %u", out[i]);
++    }
++    fprintf(f, "\n");
++  };
++  {
++    const double d1[] = {16.6667, 16.6667, 33.3333, 16.6667, 33.3333, 16.6667, 16.6667, 50.0};
++    uint32_t o1[8] = {};
++    run_seq("60fps with dropped span (33.3/50ms)", d1, 8, o1);
++    check(o1[0] == 2 && o1[1] == 2 && o1[2] == 4 && o1[3] == 2 && o1[4] == 4 && o1[5] == 2 &&
++              o1[6] == 2 && o1[7] == 6,
++          "dropped spans: dt=2T -> 4, dt=3T -> 6, steady -> 2");
++    const double t30 = 1000.0 / 30.0;
++    const double d2[] = {t30, t30, t30 * 2.0, t30, t30 * 3.0};
++    uint32_t o2[5] = {};
++    run_seq("30fps with dropped span (66.7/100ms)", d2, 5, o2);
++    check(o2[0] == 4 && o2[1] == 4 && o2[2] == 6 && o2[3] == 4 && o2[4] == 6,
++          "30fps dropped span: 2T -> 6 (capped), 3T -> 6");
++    const double t25 = 40.0;
++    const double d3[] = {t25, t25, t25 * 2.0, t25, t25, t25};
++    uint32_t o3[6] = {};
++    run_seq("25fps with dropped span (80ms)", d3, 6, o3);
++    check(o3[2] == 6, "25fps dropped span dt=80ms -> 6 frames (capped)");
++  }
++  {
++    // Reset()：切多倍率/开关后余数清零
++    LowfpsCadence c;
++    for (int i = 0; i < 3; ++i) c.Step(40.0, D, kMaxF);
++    c.Reset();
++    check(c.Step(1000.0 / 60.0, D, kMaxF) == 2, "Reset() must clear accumulator (60fps -> 2)");
++  }
++
++  // ---- t 序列：t_i = i*D/dt（float 同式：t_step=D/dt, t=clamp(t_base+(i+1)*t_step)） ----
++  fprintf(f, "\n[t] t_i = i*D/dt, real frame t=1.0 (float, same as Renderer::RecordPresentCommands "
++             "with t_base=0, t_step=D/dt)\n");
++  struct TCase {
++    const char* label;
++    double dt;
++    uint32_t n;
++    bool capped;  // 封顶（dt/D > n）：t_step=1/n（t_i=i/n 均分源间隔），不再 D/dt
++  };
++  const TCase tc[] = {
++      {"60fps n=2", 1000.0 / 60.0, 2, false},   {"50fps n=2", 20.0, 2, false},
++      {"50fps n=3", 20.0, 3, false},            {"40fps n=3", 25.0, 3, false},
++      {"30fps n=4", 1000.0 / 30.0, 4, false},   {"25fps n=4", 40.0, 4, false},
++      {"25fps n=5", 40.0, 5, false},             {"20fps n=6", 50.0, 6, false},
++      {"18fps cap6", 1000.0 / 18.0, 6, true},    {"15fps cap6", 1000.0 / 15.0, 6, true},
++  };
++  for (const auto& c : tc) {
++    const float Df = 1000.0f / 120.0f;
++    const float dtf = c.capped ? static_cast<float>(c.n) * Df : static_cast<float>(c.dt);
++    fprintf(f, "[t] %-11s dt=%7.3f%s -> t=[", c.label, c.dt, c.capped ? " (cap: dt_eff=n*D)" : "");
++    for (uint32_t i = 1; i <= c.n - 1; ++i) {
++      const float t = LowfpsTAt(i, dtf, Df);
++      fprintf(f, "%s%.4f", i > 1 ? ", " : "", t);
++    }
++    fprintf(f, "] (+ real t=1.0; step=D/dt=%.4f)\n", LowfpsTStep(dtf, Df));
++    // 断言：t 严格递增、落在 [0.05,0.95]、= clamp(i*D/dt_eff)（未封顶时 dt_eff=dt）
++    float prev = 0.0f;
++    for (uint32_t i = 1; i <= c.n - 1; ++i) {
++      const float t = LowfpsTAt(i, dtf, Df);
++      check(t > prev && t <= 0.95f + 1e-6f, "t sequence must be increasing in [0.05,0.95]");
++      const float raw = float(i) * (Df / dtf);
++      const float expect = raw < 0.05f ? 0.05f : (raw > 0.95f ? 0.95f : raw);
++      check(std::fabs(t - expect) < 1e-5f, "t_i must equal clamp(i*D/dt)");
++      prev = t;
++    }
++  }
++
++  // 25fps：帧数 4/5 序列 + 对应 t（前 8 对，完整输出）——验证「4/5 交替 + t 对齐显示槽」
++  {
++    LowfpsCadence c;
++    fprintf(f, "\n[trace] 25fps (dt=40ms, D=8.333ms) first 8 pairs:\n");
++    for (int k = 0; k < 8; ++k) {
++      const uint32_t n = c.Step(40.0, D, kMaxF);
++      const float dtf = 40.0f, Df = 1000.0f / 120.0f;
++      fprintf(f, "  pair %d: n=%u t=[", k, n);
++      for (uint32_t i = 1; i <= n - 1; ++i)
++        fprintf(f, "%s%.4f", i > 1 ? "," : "", LowfpsTAt(i, dtf, Df));
++      fprintf(f, "] acc=%.4f\n", c.acc);
++    }
++    // 期望：每 5 对一个 4 + 四个 5 → 4,5,5,5,5,4,5,5（平均 4.8 → 25×4.8=120fps）
++    c.Reset();
++    const uint32_t exp25[] = {4, 5, 5, 5, 5, 4, 5, 5};
++    for (int k = 0; k < 8; ++k) {
++      const uint32_t n = c.Step(40.0, D, kMaxF);
++      check(n == exp25[k], "25fps sequence must be 4,5,5,5,5,4,5,5");
++      if (n != exp25[k]) fprintf(f, "  (pair %d got n=%u expected %u)\n", k, n, exp25[k]);
++    }
++    fprintf(f, "[t] 25fps n=4 t=[0.2083, 0.4167, 0.6250] + real 1.0\n");
++    fprintf(f, "[t] 25fps n=5 t=[0.2083, 0.4167, 0.6250, 0.8333] + real 1.0\n");
++  }
++
++  fprintf(f, "\n[selftest] %s (fails=%d)\n", fails == 0 ? "PASS" : "FAIL", fails);
++  fclose(f);
++  return fails == 0 ? 0 : 1;
++}
++
+ static int RunApp(int argc, wchar_t** argv) {
++  // [lowfps-cadence] 离线数值自测：在单实例锁/窗口之前处理（可与正在运行的实例并存）。
++  for (int i = 1; i < argc; ++i) {
++    if (wcscmp(argv[i], L"--cadence-selftest") == 0) return RunCadenceSelfTest(argc, argv);
++  }
+   // 提高系统定时器精度到 1ms：默认 15.6ms 粒度会让 Sleep(1) 实际睡 15.6ms，
+   // 采集循环因此被压到 60 次/秒以下，在游戏里会漏帧（表现为“只采到 20 帧”）。
+   {
+@@ -930,22 +1136,36 @@
+        renderer.ifnet_active() ? (renderer.ifnet_npu() ? "NPU" : "GPU/XMX") : "块匹配", display_hz,
+        g_force_mult > 0 ? "手动" : "自适应(刷新率/源帧率)");
+ 
+-  // ---- [opt-pacing] 帧节奏开关（环境变量；默认即推荐值）----
+-  //   XMX_FPS_GUARD=0          关低帧保护（默认 1；源 EMA < 15 → 直通 1x，>= 18.5 恢复）
++  // ---- [lowfps-cadence] 帧节奏开关（环境变量；默认即推荐值）----
++  //   XMX_LOWFPS_AUTO=0        关低帧自适应分数节拍 → 回旧逻辑（倍数 round(显示/源) clamp 1..4；
++  //                            默认开：Bresenham 分数累计器按本对实际 dt 算 frames，最多 8 张）
++  //   XMX_FPS_GUARD=1          低帧保护（默认关；<8fps 持续 2s → 直通 1x，>=12fps 持续 2s → 恢复）
+   //   XMX_FPS_GUARD_FORCE=1/0  强制直通 / 强制关（A/B 验证直通路径用）
+-  //   XMX_T_MODE=0|3           [view-motion] t 策略：0=旧 t=D/dt（A/B）；3=等速 t=1-D/T̄（默认）
++  //   XMX_T_MODE=0|3           [view-motion] t 策略（仅旧路径/固定倍率）：3=等速 t=1-D/T̄（默认）
++  //                            低帧分数节拍路径固定用 t_i=i*D/dt（60fps 时与 t_mode=3 相同）
++  //   XMX_LOWFPS_TRACE=1       每个低帧节拍对打一行 [lowfps-trace]（dt→frames→t 序列，验证用）
+   // 阈值（LO/HI）与真实时间戳已固化；SWAP_IMAGES 已删。
+   struct PacingOpts {
+-    bool guard = true;
++    bool guard = false;
+     int guard_force = -1;
+     int t_mode = 3;
++    bool lowfps_auto = true;
++    bool lowfps_trace = false;
+   } pacing;
+   {
+-    pacing.guard = EnvFlag("XMX_FPS_GUARD", true);
++    pacing.guard = EnvFlag("XMX_FPS_GUARD", false);
+     pacing.guard_force = EnvInt("XMX_FPS_GUARD_FORCE", -1);
+     pacing.t_mode = EnvInt("XMX_T_MODE", 3) == 0 ? 0 : 3;  // 只留 0（旧）与 3（默认）
+-    Logf("[pacing] t_mode=%d 低帧保护=%d (lo=%.1f hi=%.1f fps, force=%d)", pacing.t_mode,
+-         pacing.guard ? 1 : 0, kGuardLo, kGuardHi, pacing.guard_force);
++    pacing.lowfps_auto = EnvFlag("XMX_LOWFPS_AUTO", true);
++    pacing.lowfps_trace = EnvFlag("XMX_LOWFPS_TRACE", false);
++    Logf("[pacing] t_mode=%d 低帧保护=%d (lo=%.1f hi=%.1f fps, force=%d, 持续=%.1fs) 低帧自适应分数节拍=%d (2..%u frames)",
++         pacing.t_mode, pacing.guard ? 1 : 0, kGuardLo, kGuardHi, pacing.guard_force, kGuardHoldSec,
++         pacing.lowfps_auto ? 1 : 0, Renderer::kMaxPresentFrames);
++    if (pacing.lowfps_auto) {
++      Logf("[lowfps] 分数节拍开启：acc+=dt/D, n=floor(acc) clamp [2,%u], t_i=i*D/dt（D=%.3f ms @%dHz）"
++           " | 预期 60→2 50→2/3 40→3 30→4 25→4/5 20→6（≤18fps 封顶 6）；XMX_LOWFPS_AUTO=0 回旧",
++           Renderer::kMaxPresentFrames, 1000.0 / static_cast<double>(display_hz), display_hz);
++    }
+   }
+   renderer.set_t_mode(pacing.t_mode);
+   if (g_bench) {
+@@ -992,6 +1212,18 @@
+   bool lowfps_guard_on = false;
+   uint32_t guard_sw_on = 0, guard_sw_off = 0;
+   uint32_t guard_win_pairs = 0;
++  double guard_below_since = 0.0, guard_above_since = 0.0;  // [lowfps] 持续 2s 才切 guard
++  // [lowfps-cadence] 低帧自适应分数节拍状态 + 每 2s 窗统计（验证用）
++  LowfpsCadence lowfps_cad;
++  uint32_t lowfps_hist[Renderer::kMaxPresentFrames + 1] = {};  // 本窗 frames 分布（下标=frames）
++  uint32_t lowfps_win_n = 0;       // 本窗实际渲染的对数
++  uint32_t lowfps_win_frames = 0;  // 本窗实际输出帧数合计（Σframes）
++  uint32_t lowfps_drive_n = 0;     // 本窗走分数节拍的对数（auto 且未 guard/未强制）
++  double lowfps_win_dt_sum = 0.0;  // 本窗分数节拍 dt 合计
++  double lowfps_last_dt = 0.0;     // 末对 dt（分数节拍）
++  double lowfps_last_acc = 0.0;    // 末对 acc（Step 后的余数）
++  uint32_t lowfps_last_frames = 0; // 末对 frames（分数节拍）
++  int last_seen_mult = g_force_mult;  // 热键改倍率 → 清分数节拍余数
+   INT64 last_rendered_src_ts = 0;  // 上一对渲染的 cur 源帧时间戳（算真实源间隔 / prev 槽校验）
+   int last_rendered_slot = -1;
+   double ema_pair_ms = 0.0, last_pair_wall = 0.0;  // [view-motion] RenderPair 调用间隔 EMA（mode 3 等速 t 用）
+@@ -1180,6 +1412,14 @@
+     lowfps_guard_on = false;
+     guard_sw_on = guard_sw_off = 0;
+     guard_win_pairs = 0;
++    guard_below_since = guard_above_since = 0.0;
++    lowfps_cad.Reset();
++    for (auto& h : lowfps_hist) h = 0;
++    lowfps_win_n = lowfps_win_frames = lowfps_drive_n = 0;
++    lowfps_win_dt_sum = 0.0;
++    lowfps_last_dt = 0.0;
++    lowfps_last_acc = 0.0;
++    last_seen_mult = g_force_mult;
+     last_rendered_src_ts = 0;
+     last_rendered_slot = -1;
+     ema_pair_ms = 0.0;
+@@ -1327,6 +1567,11 @@
+       fps_count = 0;
+       for (auto& p : pending) p = false;
+       lowfps_guard_on = false;
++      guard_below_since = guard_above_since = 0.0;
++      lowfps_cad.Reset();
++      for (auto& h : lowfps_hist) h = 0;
++      lowfps_win_n = lowfps_win_frames = lowfps_drive_n = 0;
++      lowfps_win_dt_sum = 0.0;
+       last_rendered_src_ts = 0;
+       last_rendered_slot = -1;
+       ShowWindow(hwnd, (g_fg_on && !g_hide_overlay) ? SW_SHOWNOACTIVATE : SW_HIDE);
+@@ -1495,12 +1740,54 @@
+       copyOk = capture.WaitCopy(capture.zero_copy() ? frame_tex[r] : r);
+       sumCopy += NowSeconds() - tc0;
+     }
++    bool lowfps_drive = false;   // [lowfps-cadence] 本对 frames/t 是否走新分数节拍
++    double lowfps_dt_ms = 0.0;   // 本对用来算 n / t 的 dt
+     if (pending[r] && copyOk) {
+-      // 倍率：手动 > 自适应（显示刷新率 / 源帧率，四舍五入到 1~4x）
++      // [lowfps-cadence] 本对真实源间隔 dt（WGC SystemRelativeTime；先算，供 frames 决策）：
++      //   只接受 [8, 100] ms（12fps~125fps）；要求上一对渲染的就是 prev 槽（防丢帧/resize 后
++      //   拿错 prev 的 st）。drain 丢帧 → 本对 dt 是 2T/3T（跨度）→ 自动多补帧填满显示槽。
++      //   异常 → 用源间隔 EMA 兜底（旧路径也用它）。
++      double real_dt_ms = 0.0;
++      {
++        const int prev_slot = (static_cast<int>(r) + Capture::kSlots - 1) % Capture::kSlots;
++        const INT64 cur_ts = frame_src_ts[r];
++        if (cur_ts > 0 && last_rendered_src_ts > 0 && last_rendered_slot == prev_slot) {
++          const double dt_ms = double(cur_ts - last_rendered_src_ts) / 10000.0;
++          if (dt_ms >= 8.0 && dt_ms <= 100.0) real_dt_ms = dt_ms;
++        }
++      }
++      const double ema_src_ms = capture.source_frame_ms() > 1.0
++                                    ? capture.source_frame_ms()
++                                    : ema_dt * 1000.0;
++      const double disp_ms = 1000.0 / static_cast<double>(display_hz);
++      if (g_force_mult != last_seen_mult) {  // 热键/托盘改倍率 → 清分数节拍余数（从新倍率重新起算）
++        last_seen_mult = g_force_mult;
++        lowfps_cad.Reset();
++      }
++
++      // 倍率：手动 3/4（强制）> 低帧自适应分数节拍（默认开）> 旧逻辑（XMX_LOWFPS_AUTO=0 回旧）。
++      //   - 手动 --mult 3/4 强制仍生效（不被低帧节拍改）；
++      //   - 手动 mult=2 也走低帧节拍（低帧才补：60fps 仍 2，25fps→4/5）；mult=1 保持 1x 直通；
++      //   - auto(mult=0)：分数节拍（60→2、50→2/3、40→3、25→4/5、20→6、15→8）；
++      //     dt 不可信（DDA）→ 2x（旧行为）；源 > ~80fps → 旧四舍五入规则（可 1x）。
+       frames = 2;
+-      if (g_force_mult > 0) {
++      if (g_force_mult >= 3) {
++        frames = static_cast<uint32_t>(std::clamp(g_force_mult, 3, 4));
++      } else if (g_force_mult == 1) {
++        frames = 1;
++      } else if (pacing.lowfps_auto) {
++        lowfps_dt_ms = real_dt_ms > 0.0 ? real_dt_ms : ema_src_ms;
++        if (real_dt_ms > 0.0 || capture.source_fps() > 1.0) {
++          lowfps_drive = true;
++          frames = lowfps_cad.Step(lowfps_dt_ms, disp_ms, Renderer::kMaxPresentFrames);
++          if (g_force_mult == 2 && frames < 2) frames = 2;  // 手动 2x：至少 2x
++        } else {
++          frames = 2;  // DDA / 源率不可信：固定 2x（旧行为）
++        }
++      } else if (g_force_mult > 0) {
+         frames = static_cast<uint32_t>(std::clamp(g_force_mult, 1, 4));
+       } else {
++        // ---- 旧逻辑（XMX_LOWFPS_AUTO=0 回旧）：自适应（显示刷新率 / 源帧率，四舍五入 1~4x）----
+         const double sfps = capture.source_fps();
+         // DDA 没有源帧时间戳：此前用「抓帧间隔 EMA」兜底，但那是我们自己的渲染节拍，
+         // 不是源帧率 → 慢→ema 大→4x→present/合成更多→更慢 的正反馈。
+@@ -1513,53 +1800,57 @@
+         }
+       }
+ 
+-      // [opt-pacing] 低帧保护（Vela 式滞回）：源 EMA < lo → 直通 1x（不插帧 / 不 warp / 不 NPU 推理）；
+-      //   源 EMA >= hi → 恢复。源 EMA 是 WGC 保留帧的 0.8/0.2 EMA（drain 下≈实际喂给渲染的源帧率）。
+-      //   XMX_FPS_GUARD=0 关闭；LO/HI 可调；XMX_FPS_GUARD_FORCE=1/0 强制（A/B 验证直通路径）。
++      // [lowfps-cadence] 低帧保护（默认关；XMX_FPS_GUARD=1 才启用）：只在极低帧（<8fps）连续 2s 后
++      //   直通 1x；>=12fps 连续 2s 后恢复。旧版 15/18.5 滞回太窄（13 分钟 toggle 66 次）、且 15–20fps
++      //   切 1x 直接把输出砍半 —— 现在低帧由分数节拍补帧，guard 默认不再参与。
+       bool guard_now = false;
+       if (!pacing.guard || pacing.guard_force == 0) {
+         lowfps_guard_on = false;
++        guard_below_since = guard_above_since = 0.0;
+       } else if (pacing.guard_force == 1) {
+         if (!lowfps_guard_on) ++guard_sw_on;
+         lowfps_guard_on = true;
+         guard_now = true;
+       } else {
+         const double sfps_now = capture.source_fps();
++        const double gnow = NowSeconds();
+         if (sfps_now > 1.0) {
+-          if (!lowfps_guard_on && sfps_now < kGuardLo) {
+-            lowfps_guard_on = true;
+-            ++guard_sw_on;
+-            Logf("[guard] 低帧保护 开启：源 EMA %.1f fps < %.1f → 直通 1x（不插帧/NPU）",
+-                 sfps_now, kGuardLo);
+-          } else if (lowfps_guard_on && sfps_now >= kGuardHi) {
+-            lowfps_guard_on = false;
+-            ++guard_sw_off;
+-            Logf("[guard] 低帧保护 关闭：源 EMA %.1f fps >= %.1f → 恢复 %ux 插帧", sfps_now,
+-                 kGuardHi, frames);
++          if (!lowfps_guard_on) {
++            if (sfps_now < kGuardLo) {
++              if (guard_below_since <= 0.0) guard_below_since = gnow;
++              if (gnow - guard_below_since >= kGuardHoldSec) {
++                lowfps_guard_on = true;
++                ++guard_sw_on;
++                guard_below_since = guard_above_since = 0.0;
++                lowfps_cad.Reset();  // 切 1x：清分数节拍余数；恢复后从 2x 重新起算
++                Logf("[guard] 低帧保护 开启：源 EMA %.1f fps < %.1f 持续 %.1fs → 直通 1x（不插帧/NPU）",
++                     sfps_now, kGuardLo, kGuardHoldSec);
++              }
++            } else {
++              guard_below_since = 0.0;
++            }
++          } else if (sfps_now >= kGuardHi) {
++            if (guard_above_since <= 0.0) guard_above_since = gnow;
++            if (gnow - guard_above_since >= kGuardHoldSec) {
++              lowfps_guard_on = false;
++              ++guard_sw_off;
++              guard_below_since = guard_above_since = 0.0;
++              Logf("[guard] 低帧保护 关闭：源 EMA %.1f fps >= %.1f 持续 %.1fs → 恢复插帧",
++                   sfps_now, kGuardHi, kGuardHoldSec);
++            }
++          } else {
++            guard_above_since = 0.0;
+           }
+           guard_now = lowfps_guard_on;
+         }
+       }
+-      if (guard_now) frames = 1;
++      if (guard_now) {
++        frames = 1;
++        lowfps_drive = false;
++        lowfps_cad.Reset();  // guard 直通期间不累计分数余数
++      }
+       last_frames = frames;
+ 
+-      // [opt-pacing] t_step 用本对 uPrev→uCur 两帧的真实 WGC SystemRelativeTime 差（不是 EMA）：
+-      //   t_step = display_interval / 真实源间隔（120Hz 2x 35fps→≈0.284；60Hz→≈0.57）。
+-      //   只接受 [8, 80] ms；且要求上一对渲染的就是 prev 槽（防丢帧/resize 后拿错 prev 的 st）。
+-      //   异常 → 回退 EMA（旧行为）；guard 直通时 frames=1 不用 t。
+-      double real_dt_ms = 0.0;
+-      {
+-        const int prev_slot = (static_cast<int>(r) + Capture::kSlots - 1) % Capture::kSlots;
+-        const INT64 cur_ts = frame_src_ts[r];
+-        if (cur_ts > 0 && last_rendered_src_ts > 0 && last_rendered_slot == prev_slot) {
+-          const double dt_ms = double(cur_ts - last_rendered_src_ts) / 10000.0;
+-          if (dt_ms >= 8.0 && dt_ms <= 80.0) real_dt_ms = dt_ms;
+-        }
+-      }
+-      const double ema_src_ms = capture.source_frame_ms() > 1.0
+-                                    ? capture.source_frame_ms()
+-                                    : ema_dt * 1000.0;
+-      const double src_ms_used = (frames > 1 && real_dt_ms > 0.0) ? real_dt_ms : ema_src_ms;
+       // [view-motion] t_mode=3（等速）：t = 1 - D/对间隔；对间隔用「RenderPair 调用间隔 EMA」
+       //   而不是本对 dt —— 同一 t 让 prev→synth 与 synth→cur 两步速度相等（dt=33/50 时不再
+       //   先慢后猛跳）。无 drain 稳态 T̄≈dt≈16.7 → t=.5（与 v8 行为重合）。
+@@ -1573,9 +1864,40 @@
+         }
+         last_pair_wall = nowp;
+       }
+-      const double timing_ms =
+-          (pacing.t_mode == 3 && ema_pair_ms > 1.0) ? ema_pair_ms : src_ms_used;
+-      renderer.set_timing(static_cast<float>(timing_ms), 1000.0f / static_cast<float>(display_hz));
++      if (lowfps_drive) {
++        // [lowfps-cadence] 分数节拍：t_base=0、t_step = D / 本对实际 dt → t_i = i*D/dt，
++        //   合成帧正好落在显示槽 i 上（真实帧 t=1）。要覆盖 t_mode=3 的 2x 特例（1−D/T̄）：
++        //   新节拍下 n 填满 dt/D 个显示槽、prev→synth 间隔就是 1 个 D（不再是 T̄−D），
++        //   所以 2 帧也按 i*D/dt；60fps@120Hz 时 D/dt=0.5，与旧 t 完全相同。
++        //   若被 kMaxPresentFrames 截顶（15–19fps，raw>6）：dt 填不满 n 个槽 → 改用 t_step=1/n
++        //   （t_i=i/n 把整个源间隔均分，避免最后一步从 i*D/dt 猛跳到 1）。
++        const double lowfps_t_dt = (lowfps_cad.last_capped && frames >= 2)
++                                       ? double(frames) * disp_ms
++                                       : lowfps_dt_ms;
++        renderer.set_t_mode(0);
++        renderer.set_timing(static_cast<float>(lowfps_t_dt), 1000.0f / static_cast<float>(display_hz));
++      } else {
++        renderer.set_t_mode(pacing.t_mode);
++        const double src_ms_used = (frames > 1 && real_dt_ms > 0.0) ? real_dt_ms : ema_src_ms;
++        const double timing_ms =
++            (pacing.t_mode == 3 && ema_pair_ms > 1.0) ? ema_pair_ms : src_ms_used;
++        renderer.set_timing(static_cast<float>(timing_ms), 1000.0f / static_cast<float>(display_hz));
++      }
++      if (pacing.lowfps_trace && lowfps_drive) {
++        // 验证用：dt → frames → t 序列（与 RecordPresentCommands 同式，t_base=0）
++        const double lowfps_t_dt = (lowfps_cad.last_capped && frames >= 2)
++                                       ? double(frames) * disp_ms
++                                       : lowfps_dt_ms;
++        const float dtf = static_cast<float>(lowfps_t_dt);
++        const float Df = 1000.0f / static_cast<float>(display_hz);
++        char tb[160];
++        int tl = 0;
++        for (uint32_t ti = 1; ti <= frames - 1 && tl < (int)sizeof(tb) - 16; ++ti)
++          tl += snprintf(tb + tl, sizeof(tb) - tl, "%s%.4f", ti > 1 ? "," : "", LowfpsTAt(ti, dtf, Df));
++        if (frames <= 1) tb[0] = '\0';
++        Logf("[lowfps-trace] dt=%.2f -> frames=%u (acc=%.3f, raw=%u, D=%.3f Hz=%d) t=[%s]",
++             lowfps_dt_ms, frames, lowfps_cad.acc, lowfps_cad.last_raw_frames, Df, display_hz, tb);
++      }
+ 
+       if (capture.zero_copy()) {
+         // 零拷贝：先等该槽上一次 present 用完 desc_set_[r]（uCur），再改描述符绑定；
+@@ -1638,18 +1960,52 @@
+         ++rel_n;
+       }
+       ++fps_count;
++      // [lowfps-cadence] 本窗 frames 分布（含所有成功渲染的对；guard 1x 也计入 → 直方图有 1x 桶）
++      if (!g_diag && frames >= 1 && frames <= Renderer::kMaxPresentFrames) {
++        ++lowfps_hist[frames];
++        ++lowfps_win_n;
++        lowfps_win_frames += frames;
++        if (lowfps_drive) {
++          ++lowfps_drive_n;
++          lowfps_win_dt_sum += lowfps_dt_ms;
++          lowfps_last_dt = lowfps_dt_ms;
++          lowfps_last_acc = lowfps_cad.acc;
++          lowfps_last_frames = frames;
++        }
++      }
+       const double now = NowSeconds();
+       const double t2s0 = now;
+       if (now - fps_t0 >= 2.0) {
+         const bool verbose = LogVerbose();
+-        const double fps = fps_count / (now - fps_t0);
+-        // ---- 默认摘要（5 行/2s）：[main] 渲染、[perf]、[lat]、[grab]、[pace] ----
++        const double win_sec = now - fps_t0;
++        const double fps = fps_count / win_sec;
++        // [lowfps-cadence] 本窗帧数分布 / 平均倍率 / 输出 fps：分数节拍下 frames 逐对变化
++        // （50fps→2/3、25fps→4/5），不能再拿最后一对的 frames 当整窗倍率。
++        uint32_t hmin = 0, hmax = 0;
++        for (uint32_t k = 1; k <= Renderer::kMaxPresentFrames; ++k) {
++          if (lowfps_hist[k]) {
++            if (!hmin) hmin = k;
++            hmax = k;
++          }
++        }
++        const double avg_out_frames =
++            lowfps_win_n > 0 ? double(lowfps_win_frames) / double(lowfps_win_n) : double(frames);
++        const double out_fps = lowfps_win_n > 0 ? double(lowfps_win_frames) / win_sec : fps * frames;
++        // ---- 默认摘要（6 行/2s）：[main] 渲染、[perf]、[lat]、[grab]、[pace]、[lowfps] ----
+         // XMX_LOG_VERBOSE=1 恢复逐项明细：[capture]/[ddastat]/[capture2]、[grab]/[pace] 全量、
+         // [guard]、[fence]/[loop2]、[ifnet-npu]/[npu-async] 分段。
+-        Logf("[main] 渲染 %.1f fps -> 输出 %ux (%.0f fps), 等帧+拿图 %.1f/呈现 %.1f/栅栏 %.1f ms, 单帧 %.2f ms | 源窗口 %.1f ms (%.1f fps)",
+-             fps, frames, fps * frames, renderer.last_acquire_ms(), renderer.last_present_ms(),
+-             renderer.last_wait_ms(), renderer.last_gpu_ms(), capture.source_frame_ms(),
+-             capture.source_fps());
++        if (hmin > 0 && hmin != hmax) {
++          // 混合倍率窗（分数节拍）：平均倍率 + 实际输出帧数/秒
++          Logf("[main] 渲染 %.1f fps -> 输出 平均 %.2fx (%.0f fps), 等帧+拿图 %.1f/呈现 %.1f/栅栏 %.1f ms, 单帧 %.2f ms | 源窗口 %.1f ms (%.1f fps)",
++               fps, avg_out_frames, out_fps, renderer.last_acquire_ms(),
++               renderer.last_present_ms(), renderer.last_wait_ms(), renderer.last_gpu_ms(),
++               capture.source_frame_ms(), capture.source_fps());
++        } else {
++          Logf("[main] 渲染 %.1f fps -> 输出 %ux (%.0f fps), 等帧+拿图 %.1f/呈现 %.1f/栅栏 %.1f ms, 单帧 %.2f ms | 源窗口 %.1f ms (%.1f fps)",
++               fps, frames, out_fps, renderer.last_acquire_ms(), renderer.last_present_ms(),
++               renderer.last_wait_ms(), renderer.last_gpu_ms(), capture.source_frame_ms(),
++               capture.source_fps());
++        }
+         {
+           const uint64_t a = capture.grab_attempts();
+           const uint64_t g = capture.grab_frames();
+@@ -1781,6 +2137,28 @@
+             }
+           }
+         }
++        // [lowfps-cadence] 分数节拍窗摘要（默认 1 行/2s；XMX_LOWFPS_AUTO=0 时不打）：
++        //   本窗帧数分布 / 平均倍率 / 实际输出 fps / 均 dt / 末对 dt→frames(acc) / 源 EMA。
++        if (pacing.lowfps_auto) {
++          char hb[192];
++          int hl = 0;
++          hb[0] = '\0';
++          for (uint32_t k = 1; k <= Renderer::kMaxPresentFrames; ++k) {
++            if (lowfps_hist[k] && hl < static_cast<int>(sizeof(hb)) - 24)
++              hl += snprintf(hb + hl, sizeof(hb) - hl, "%s%u×%u", hl > 0 ? " " : "", k,
++                             lowfps_hist[k]);
++          }
++          if (hl == 0) snprintf(hb, sizeof(hb), "-");
++          if (lowfps_drive_n > 0) {
++            Logf("[lowfps] auto=1 本窗 %s | 平均 %.2fx → 输出 %.0f fps | 分数节拍 %u/%u 对 | 均 dt %.1f ms | 末对 dt %.1f → frames=%u (acc=%.2f) | 源EMA %.1f",
++                 hb, avg_out_frames, out_fps, lowfps_drive_n, lowfps_win_n,
++                 lowfps_win_dt_sum / double(lowfps_drive_n), lowfps_last_dt, lowfps_last_frames,
++                 lowfps_last_acc, capture.source_fps());
++          } else {
++            Logf("[lowfps] auto=1 本窗 %s | 平均 %.2fx → 输出 %.0f fps | 分数节拍 0/%u 对（--mult 1/3/4、guard 1x 或 dt 不可信）| 源EMA %.1f",
++                 hb, avg_out_frames, out_fps, lowfps_win_n, capture.source_fps());
++          }
++        }
+         if (verbose) {
+           // [opt-pacing] 低帧保护：状态 / 本窗直通对数 / 累计切换次数
+           Logf("[guard] 低帧保护=%s 状态=%s | 本窗直通 %u/%u 对 | 源 EMA %.1f fps (lo=%.1f hi=%.1f) | 切换 on=%u off=%u",
+@@ -1798,6 +2176,9 @@
+         fps_t0 = now;
+         fps_count = 0;
+         guard_win_pairs = 0;
++        for (auto& h : lowfps_hist) h = 0;
++        lowfps_win_n = lowfps_win_frames = lowfps_drive_n = 0;
++        lowfps_win_dt_sum = 0.0;
+       }
+       sum2s += NowSeconds() - t2s0;
+     } else if (pending[r]) {
+--- a/src/vk_renderer.h
++++ b/src/vk_renderer.h
+@@ -55,11 +55,19 @@
+   bool Init(const RendererConfig& cfg);
+   // 零拷贝：把槽 slot 的 "当前帧" 绑定到第 tex 张抓屏纹理（更新描述符 uCur）
+   void SetSlotTexture(uint32_t slot, uint32_t tex);
+-  // frames = 本次采集要呈现的帧数（1=只出真实帧，2/3/4=补帧倍率）
++  // frames = 本次采集要呈现的帧数（1=只出真实帧，2..kMaxPresentFrames=补帧倍率；
++  //          低帧自适应分数节拍可到 8：源 20fps→6、15fps→8）
+   // slot = 采集纹理槽位；调用前必须已经 WaitFence(slot)
+   // src_ts = 该对源帧的时间戳（WGC SystemRelativeTime / DDA LastPresentTime，100ns）；[lat] 用
+   bool RenderPair(uint32_t frames, uint32_t slot, INT64 src_ts = 0);
+-  static constexpr uint32_t kMaxPresentFrames = 4;
++  // [lowfps-cadence] 4 → 6：低帧分数节拍每对最多 6 张（20fps@120Hz→6；25fps→4/5）。
++  //   sem_acquire_/sem_render_/npu_defer_idx_/npu_defer_sems_、acquire/present 的
++  //   idx/wait_sems/signal_sems 与 RecordPresentCommands 的 t 序列都按此常量走。
++  //   不能到 8：swapchain 只有 8 张图（Windows flip 模型下正在显示的 front buffer 要等
++  //   下一次 present 才能回收）→ 实测 acquire 8/8 张会永久阻塞（dt=66ms 的 8 帧对，
++  //   日志停在 AcquireSwapImages(8) begin；6 帧对同场正常）。所以 15–19fps 封顶 6 张
++  //   （18fps→108fps、15fps→90fps）；20fps 恰好 6 张→120fps。
++  static constexpr uint32_t kMaxPresentFrames = 6;
+   void Shutdown();
+   // 离线基准：同步跑 iters 次 IFRNet 推理，打印分阶段耗时（调试/调优用）
+   void BenchIfnet(int iters);
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -432,7 +432,9 @@
+   swap_format_ = chosen.format;
+ 
+   uint32_t img_count = caps.minImageCount + 1;
+-  // 一次要连续呈现两帧（真实 + 合成），尽量多留几张，减少 present 排队阻塞
++  // 一次要连续呈现一对帧（1 张真实 + 最多 7 张合成：低帧分数节拍 frames≤8），尽量多留几张，
++  // 减少 present 排队阻塞。8 张：60fps(2 帧/对)只占 2 张；20fps(6 帧/对)时 acquire 会在上一对
++  // 显示完之前挡住（FIFO 节拍），不会死锁。
+   img_count = std::max(img_count, 8u);
+   if (caps.maxImageCount > 0) img_count = std::min(img_count, caps.maxImageCount);
+   // 固定 8 张（OPT_PACING：4/5/6/8 实测无差别，交换链张数不再可调）。
+@@ -1968,6 +1970,9 @@
+ 
+ // 录 present 命令缓冲：合成帧先画（时间上更早），真实帧最后（与同步路径一致）。
+ // t 用调用方快照的 t_base / t_step（async 在 Start 时快照，sync 用当前值）。
++// 低帧自适应分数节拍（task-50）：main 对这批 pair 设 t_base=0、src_interval=本对实际 dt
++// → t_step=D/dt → 合成帧 t_i = i*D/dt（i=1..frames-1）正好落在显示槽 i 上；真实帧 t=1。
++// 60fps@120Hz：t=8.333/16.667=0.5，与旧 t_mode=3 的 1−D/T̄ 完全一致。
+ bool Renderer::RecordPresentCommands(uint32_t slot, const uint32_t* idx, uint32_t frames,
+                                      const PushConstants& pc, float t_base, float t_step) {
+   VkCommandBuffer cmd_present = cmd_present_[slot];
+@@ -2053,6 +2058,8 @@
+ }
+ 
+ // 合成帧 t 步长：2x 等速（t=1−D/T̄）由 main 用 XMX_T_MODE=3 传 T̄；其余（mode 0、3x/4x）D/T。
++// 低帧分数节拍：main 对这批 pair 设 t_mode=0 并 set_timing(本对实际 dt, D) → 这里返回 D/dt
++// （所有 frames=2..8 同一公式；60fps 时 D/dt=0.5 与 t_mode=3 相同）。
+ // （t_mode 1/2 的末端对齐/均分实验分支已删除。）
+ float Renderer::FrameTimeStep(uint32_t frames) const {
+   const bool have = src_interval_ms_ > 1.0f && display_interval_ms_ > 0.1f;
+@@ -2203,6 +2210,10 @@
+   VkDescriptorSet ds = desc_set_[slot];
+   const uint32_t frames = P.frames;
+   const double tF0 = NowSeconds();
++  // [lowfps-dbg] frames>=5（低帧分数节拍）逐段诊断：排查 8 帧/对时卡在哪一步（env 才打）
++  static const bool lowfps_dbg_on = EnvFlag("XMX_LOWFPS_DBG", false);
++  const bool lfdbg = lowfps_dbg_on && frames >= 5;
++  if (lfdbg) Logf("[lowfps-dbg] Finish enter slot=%u frames=%u q_n=%d defer_act=%d", slot, frames, npu_q_n_, (int)npu_defer_active_);
+ 
+   // 1) 等 CB1 fence：它在 2 次调用前提交 → 通常早已完成（0 等待）
+   const double tw0 = NowSeconds();
+@@ -2213,6 +2224,7 @@
+   }
+   const double wait_ms = (NowSeconds() - tw0) * 1000.0;
+   const double age_ms = (tw0 - P.t_submit) * 1000.0;
++  if (lfdbg) Logf("[lowfps-dbg] 1) CB1 wait done %.1f ms (age %.1f)", wait_ms, age_ms);
+ 
+   const float* in0 = static_cast<const float*>(ifnet_npu_in_map_[slot]);
+   const float* in1 = in0 + kIfnetNpuInFloats;
+@@ -2226,10 +2238,12 @@
+   bool npu_ok = ifnet_npu_impl_.InferBegin(in0, in1);
+   copy_ms = ifnet_npu_impl_.last_copy_ms();
+   start_ms = (NowSeconds() - tA0) * 1000.0 - copy_ms;
++  if (lfdbg) Logf("[lowfps-dbg] 2) InferBegin ok=%d copy=%.2f", (int)npu_ok, copy_ms);
+   // 3) overlap：上一对延迟的 present（6.5ms 阻塞）在 infer 飞行中执行
+   const double tP0 = NowSeconds();
+   if (npu_defer_active_ && !FlushDeferredPresent()) return false;
+   presblk_ms = (NowSeconds() - tP0) * 1000.0;
++  if (lfdbg) Logf("[lowfps-dbg] 3) FlushDeferredPresent done %.1f ms", presblk_ms);
+   if (npu_ok) {
+     // 4) wait infer（应 ≈0）+ staging→out4
+     npu_ok = ifnet_npu_impl_.InferEnd(out4);
+@@ -2237,6 +2251,7 @@
+     outcopy_ms = ifnet_npu_impl_.last_outcopy_ms();
+     npu_inf_ms = ifnet_npu_impl_.last_infer_ms();
+   }
++  if (lfdbg) Logf("[lowfps-dbg] 4) InferEnd ok=%d wait=%.2f", (int)npu_ok, inferwait_ms);
+   if (!npu_ok) {
+     static int npu_async_fail_logs = 0;
+     if ((npu_async_fail_logs++ % 60) == 0)
+@@ -2256,15 +2271,19 @@
+   vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_[slot], 3);
+   VK_CHECK(vkEndCommandBuffer(cmd));
+   const double cb2_ms = (NowSeconds() - tc0) * 1000.0;
++  if (lfdbg) Logf("[lowfps-dbg] 5) CB2 recorded %.2f ms", cb2_ms);
+ 
+   // 6) acquire 本对的 swapchain 图（原逻辑在 RenderPair 开头做；异步化后推迟到 Finish）
+   uint32_t idx[kMaxPresentFrames] = {0};
+   const double ta0 = NowSeconds();
++  if (lfdbg) Logf("[lowfps-dbg] 6) AcquireSwapImages(%u) begin", frames);
+   if (!AcquireSwapImages(slot, frames, idx)) return false;
+   const double acq_ms = (NowSeconds() - ta0) * 1000.0;
++  if (lfdbg) Logf("[lowfps-dbg] 6) AcquireSwapImages done %.1f ms", acq_ms);
+ 
+   // 7) present CB：合成帧 t 序列在 Start 时已快照（t_step / t_base / pc）
+   if (!RecordPresentCommands(slot, idx, frames, P.pc, P.t_base, P.t_step)) return false;
++  if (lfdbg) Logf("[lowfps-dbg] 7) RecordPresentCommands(%u) done", frames);
+ 
+   // 8) 提交 CB2（signal comp_done + fence）→ present CB（等 comp_done + acquire 信号量）
+   VkSemaphore comp_done = sem_compute_done_[slot];
+@@ -2298,6 +2317,7 @@
+   fence_pending_[slot] = true;
+   VK_CHECK(vkQueueSubmit(queue_, 1, &sp, present_fence_[slot]));
+   present_pending_[slot] = true;
++  if (lfdbg) Logf("[lowfps-dbg] 8) CB2+present CB submitted");
+   // epoch = 等 CB1 + copy + start + wait infer + outcopy + CB2 录制/acquire/present 录制/提交；
+   // 不含与 infer overlap 的 present 阻塞（presblk_ms 单列，[npu-async] 里报）。
+   const double epoch_ms = (NowSeconds() - tw0) * 1000.0 - presblk_ms;
+@@ -2316,6 +2336,7 @@
+   } else {
+     if (!PresentSwapImages(idx, signal_sems, frames)) return false;
+   }
++  if (lfdbg) Logf("[lowfps-dbg] 9) defer=%d done", (int)npu_defer_present_);
+ 
+   // 10) 统计 + 出队
+   npu_acc_infer_ms_ += npu_inf_ms;
+@@ -2339,16 +2360,21 @@
+   last_present_ms_ = static_cast<float>((NowSeconds() - tF0) * 1000.0);
+   last_wait_ms_ = 0.0f;
+   npu_last_finished_src_ts_ = P.src_ts;               // [lat] Start 时快照的源帧时间戳
++  if (lfdbg) Logf("[lowfps-dbg] Finish exit slot=%u", slot);
+   return true;
+ }
+ 
+ // 异步版 RenderPair（frames > 1）：Start 当前对 + Finish 最老 pending 对。
+ bool Renderer::RenderPairNpuAsync(uint32_t frames, uint32_t slot, INT64 src_ts) {
+   const double tEntry = NowSeconds();
++  static const bool lowfps_dbg_on2 = EnvFlag("XMX_LOWFPS_DBG", false);
++  const bool lfdbg = lowfps_dbg_on2 && frames >= 5;
++  if (lfdbg) Logf("[lowfps-dbg] RPNpuAsync enter frames=%u slot=%u q_n=%d", frames, slot, npu_q_n_);
+   // 注意：NPU 异步路径每对在 Finish 里一次 present 完（含真实帧），不使用 pending_present_*
+   // （那三个字段只服务同步路径的分拆呈现，见 vk_renderer.h）。
+   // 0) 该槽上一次 present 的 CB 必须已完成才能复用（DDA 路径靠这里；零拷贝 main 已 TryRetirePresent）
+   WaitPresentSlot(slot);
++  if (lfdbg) Logf("[lowfps-dbg] WaitPresentSlot done");
+ 
+   // 1) Start 当前对：录 CB1 → 提交，不等 fence
+   //    （防呆：该槽还在 pending 流水线里时先按 FIFO 收尾到它空闲——正常 lag/槽序下不会发生）
+@@ -2365,6 +2391,7 @@
+   pc.use_flow = 1;
+   pc.pad = 2;
+   if (!StartNpuPair(frames, slot, pc, t_step, t_base, src_ts)) return false;
++  if (lfdbg) Logf("[lowfps-dbg] StartNpuPair done q_n=%d", npu_q_n_);
+ 
+   // 2) 动态早 Finish（延迟优化）：
+   //    - 最老 pending 的 CB1 fence 已 signaled（vkGetFenceStatus，非阻塞）→ 立刻 Finish：
+@@ -2380,7 +2407,9 @@
+     const bool early = early_allowed && npu_q_n_ > 0 && fence_pending_[oldest] &&
+                        vkGetFenceStatus(device_, fence_[oldest]) == VK_SUCCESS;
+     if (early || npu_q_n_ > npu_async_depth_ - 1) {
++      if (lfdbg) Logf("[lowfps-dbg] calling FinishOneNpuPair (q_n=%d depth=%d)", npu_q_n_, npu_async_depth_);
+       if (!FinishOneNpuPair()) return false;
++      if (lfdbg) Logf("[lowfps-dbg] FinishOneNpuPair returned q_n=%d", npu_q_n_);
+     }
+     // 2b) Finish 之后再补一次「早 Finish」：Finish 本身要 3–8ms（infer 3.3ms + CB2/提交），这段时间里
+     //     下一个 pending（1 对前提交的 CB1）往往已经 signaled → 再 Finish 一对，把 pending 从 2 吃回 1

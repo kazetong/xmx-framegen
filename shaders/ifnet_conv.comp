@@ -1,0 +1,495 @@
+#version 460
+// IFRNet 通用卷积层（XMX cooperative matrix 8x16x16 f16）。
+//
+// 一个 workgroup = 1 个 subgroup(32 lane) = 1 个输出 tile：
+//   M=8：8 个输出像素（线性编号 tile*8+i）
+//   N=16：16 个输出通道（workgroupID.y * 16 起）
+//   K：按 mode 展开后拆 ceil(K/16) 段，逐段 coopMatMulAdd 累加（f16 累加）
+//
+// mode 0: conv 3x3 s1（K = 9*Cin）
+// mode 1: conv 3x3 s2（K = 9*Cin，输入坐标 = 输出*2 + d）
+// mode 2: ConvTranspose 4x4 s2 p1（K = 16*Cin；等价 zero-stuffing 2x 后的 4x4 conv s1：
+//         采样位 sx = x+1-kx，sy = y+1-ky；仅偶坐标有效 → in(s/2)，奇坐标 = 0；
+//         输出尺寸 = 2x 输入）
+//
+// A[i][kk] = 输入值（zero padding）；B[kk][n] = 权重（与像素位置无关）。
+// C[8][16] 累加 → +bias → PReLU → 写 dst（(y*W + x)*Cout + c，f16）。
+//
+// conv/convs2 输入最多 3 个源张量按通道拼接（decoder cat 输入）；
+// 单源 + 通道窗口（ResBlock conv2/conv4 只吃 side 段）用 src.cn < src.per 表达。
+// convt 恒单源（s1 段）；convt 层权重文件里 PReLU slope 已导出为 1.0（恒等），
+// 所以这里统一套 PReLU 不会裁掉负的光流值。
+//
+// ---- 性能结构（conv-opt 重写；数值语义与原版等价，紧凑 convt 为数学等价）----
+// * mode 0/1 共用常量 kDim=3 循环（/9、/3 常量乘移位），mode 2 单独 kDim=4 移位循环；
+//   mode 分支在 K 循环之外，循环内无运行时 kDim 除法。
+// * 累加器 C 常驻寄存器：sC 只在开头清零一次 + coopMatLoad(C) 一次，结尾
+//   coopMatStore 一次；K 循环内不再有 C 的 shared 往返。
+// * sA/sB 双缓冲；每段只 1 次 barrier()：
+//     fill(seg, seg&1) → barrier → coopMatLoad(A,B) → coopMatMulAdd
+// * A 填充：每 lane 固定 kk（=lid&15）、4 个像素行 r0+2j（r0=lid>>4）→ sA 写出
+//   为 lid+32j，无 bank conflict；每段的 c/rel/kx/ky/源描述符按 lane 只算一次。
+// * B 填充：每 lane 固定 kk，n = r0 + 2j（j=0..7）→ 相邻 lane 读相邻 k（权重读合并）；
+//   sB 用 column-major 布局（sB[n*16+kk]），写出 lid+32j 无 bank conflict。
+// * 所有「if (a && b && ...)」写成整型 mask 位与（避免 glslc 生成嵌套短路 branch/phi）；
+//   全局→共享直接 float16_t 赋值，无 FConvert；B 地址用增量 add。
+// * conv 单源层（32/36）用专用循环：off/per 常量，4 像素绝对基址在循环外预计算。
+// * 紧凑 convt（W*H%32==0 且 Cin%4==0，dec3/dec2/dec1_up）：按输出像素奇偶类重排 tile，
+//   每通道只算 4 个有效 tap（K 16Cin→4Cin，数学等价，f16 累加分段顺序改变）；
+//   dec4_up（14x8=112 像素，每类 28 个不足 8 的倍数）仍走原 16K 路径。
+// * 写回与基线一致：coopMatStore(C, sC) → barrier → +bias →（可选残差）→ PReLU → dst。
+//
+// ---- split-K（pc.a2.w = S > 1；conv-opt v3 基础上追加）----
+// gl_WorkGroupID.z = split 序号 0..S-1；四个分支的 seg 循环都只跑
+// [segs*split/S, segs*(split+1)/S)，最后只把 f16 部分和以 f32 写
+// pbuf[(split*npix + outPr)*Cout + (n_off+n)]，bias/残差/PReLU 交给
+// ifnet_splitk_reduce.comp 做（S<=1 完全走原写回路径，结果不变）。
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32, local_size_y = 1) in;
+
+layout(binding = 5, std430) restrict readonly buffer Weights { float16_t wbuf[]; };
+layout(binding = 6, std430) restrict buffer Tensors { float16_t tbuf[]; };
+layout(binding = 10, std430) restrict writeonly buffer Partials { float pbuf[]; };
+
+layout(push_constant) uniform PC {
+  ivec4 a0;   // w_off, b_off, p_off, dst_off
+  ivec4 s0;   // src0_off, src0_c0, src0_cn, src0_per
+  ivec4 s1;   // src1_...（src1_off < 0 = 无）
+  ivec4 s2;   // src2_...
+  ivec4 a1;   // Cin, Cout, W, H（输出尺寸）
+  ivec4 a2;   // mode, Win, Hin, S（split-K 份数；0/1 = 不拆）
+  ivec4 a3;   // res_off, res_per（ResBlock 出口：x + out 后再 PReLU；-1 = 无）
+} pc;
+
+const int kM = 8;
+const int kN = 16;
+const int kK = 16;
+
+// 双缓冲：sA row-major 8x16，sB column-major 16x16（B[k][n] 在 sB[n*16+k]）。
+shared float16_t sA[2 * kM * kK];
+shared float16_t sB[2 * kK * kN];
+shared float16_t sC[kM * kN];
+
+void main() {
+  const int tile = int(gl_WorkGroupID.x);
+  const int ngrp = int(gl_WorkGroupID.y);
+  const int lid = int(gl_LocalInvocationIndex);
+
+  // push constants 一次性读入寄存器。
+  const int w_off = pc.a0.x, b_off = pc.a0.y, p_off = pc.a0.z, dst_off = pc.a0.w;
+  const int s0_off = pc.s0.x, s0_c0 = pc.s0.y, s0_cn = pc.s0.z, s0_per = pc.s0.w;
+  const int s1_off = pc.s1.x, s1_c0 = pc.s1.y, s1_cn = pc.s1.z, s1_per = pc.s1.w;
+  const int s2_off = pc.s2.x, s2_c0 = pc.s2.y, s2_cn = pc.s2.z, s2_per = pc.s2.w;
+  const int Cin = pc.a1.x, Cout = pc.a1.y, W = pc.a1.z, H = pc.a1.w;
+  const int mode = pc.a2.x, Win = pc.a2.y, Hin = pc.a2.z;
+  const int res_off = pc.a3.x, res_per = pc.a3.y;
+  const int nsplits = (pc.a2.w > 1) ? pc.a2.w : 1;
+  const int split = int(gl_WorkGroupID.z);
+
+  const int n_off = ngrp * kN;
+  const int npix = W * H;
+  // 写回目标像素（默认线性 tile*8+r；紧凑 convt 分支会改写为散列的输出坐标）。
+  int outPr = tile * kM + (lid >> 2);
+  bool outPrOk = outPr < npix;
+
+  // ---- 每 lane 固定的 A 元素：列 kkL=lid&15，行 r0, r0+2, r0+4, r0+6（r0=lid>>4）----
+  // sA 索引 = (r0+2j)*16 + kkL = lid + 32j；sB 索引（column-major）= (n0+2j)*16 + kkL = lid + 32j。
+  const int r0 = lid >> 4;      // 0/1
+  const int kkL = lid & 15;
+  const int p0 = tile * kM + r0;  // 像素 p0, p0+2, p0+4, p0+6
+
+  // 各像素 x/y：步长 2，W>=7 ⇒ 每次至多跨一行。
+  int x0 = p0 % W;
+  int y0 = p0 / W;
+  int x1 = x0 + 2, y1 = y0;
+  if (x1 >= W) { x1 -= W; y1 += 1; }
+  int x2 = x1 + 2, y2 = y1;
+  if (x2 >= W) { x2 -= W; y2 += 1; }
+  int x3 = x2 + 2, y3 = y2;
+  if (x3 >= W) { x3 -= W; y3 += 1; }
+  // 像素合法性 / B 的 n 合法性：整型 mask（0/1），循环内用按位与组合，不产生短路分支。
+  const int pv0 = (y0 < H) ? 1 : 0;
+  const int pv1 = (y1 < H) ? 1 : 0;
+  const int pv2 = (y2 < H) ? 1 : 0;
+  const int pv3 = (y3 < H) ? 1 : 0;
+
+  const int nlim = Cout - n_off;
+  const int nv0 = (r0 < nlim) ? 1 : 0;
+  const int nv1 = (r0 + 2 < nlim) ? 1 : 0;
+  const int nv2 = (r0 + 4 < nlim) ? 1 : 0;
+  const int nv3 = (r0 + 6 < nlim) ? 1 : 0;
+  const int nv4 = (r0 + 8 < nlim) ? 1 : 0;
+  const int nv5 = (r0 + 10 < nlim) ? 1 : 0;
+  const int nv6 = (r0 + 12 < nlim) ? 1 : 0;
+  const int nv7 = (r0 + 14 < nlim) ? 1 : 0;
+
+  // sC 清零一次（仅用于 C 的 coopMatLoad 初值；之后 C 常驻寄存器）。
+  for (int i = lid; i < kM * kN; i += 32) sC[i] = float16_t(0.0);
+  barrier();
+
+  coopmat<float16_t, gl_ScopeSubgroup, kM, kK, gl_MatrixUseA> A;
+  coopmat<float16_t, gl_ScopeSubgroup, kK, kN, gl_MatrixUseB> B;
+  coopmat<float16_t, gl_ScopeSubgroup, kM, kN, gl_MatrixUseAccumulator> C;
+  coopMatLoad(C, sC, 0, kN, gl_CooperativeMatrixLayoutRowMajor);
+
+  if (mode != 2) {
+    // ================= conv / convs2（kDim=3 常量）=================
+    const int stride = (mode == 1) ? 2 : 1;
+    const int kAll = 9 * Cin;
+    const int segs = (kAll + 15) >> 4;
+    const int segBeg = (segs * split) / nsplits;
+    const int segEnd = (segs * (split + 1)) / nsplits;
+    const bool multi = s1_cn > 0;
+    const int wstride = Cin * 9;        // 权重 (Cout,Cin,3,3) 的行步长
+    const int wstep = 2 * wstride;      // n → n+2
+    const int wb0 = w_off + (n_off + r0) * wstride;
+
+    // 每个像素在输入里的线性基准：lin_j = stride*(y_j*Win + x_j)
+    // 边界检查用输入坐标：ix = stride*x_j + dx, iy = stride*y_j + dy（dx,dy ∈ [-1,1]）
+    const int ax0 = stride * x0, ay0 = stride * y0;
+    const int ax1 = stride * x1, ay1 = stride * y1;
+    const int ax2 = stride * x2, ay2 = stride * y2;
+    const int ax3 = stride * x3, ay3 = stride * y3;
+    const int lin0 = ay0 * Win + ax0;
+    const int lin1 = ay1 * Win + ax1;
+    const int lin2 = ay2 * Win + ax2;
+    const int lin3 = ay3 * Win + ax3;
+
+    if (multi) {
+      // ---- 3 源拼接（decoder rb3 的 conv2）：按通道段动态选择源描述符 ----
+      for (int seg = segBeg; seg < segEnd; ++seg) {
+        const int buf = seg & 1;
+        const int k = (seg << 4) + kkL;
+        const int kv = (k < kAll) ? 1 : 0;
+
+        const int wb = wb0 + k;
+        float16_t b0 = float16_t(0.0), b1 = float16_t(0.0), b2 = float16_t(0.0), b3 = float16_t(0.0);
+        float16_t b4 = float16_t(0.0), b5 = float16_t(0.0), b6 = float16_t(0.0), b7 = float16_t(0.0);
+        int wbx = wb;
+        if ((kv & nv0) != 0) b0 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv1) != 0) b1 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv2) != 0) b2 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv3) != 0) b3 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv4) != 0) b4 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv5) != 0) b5 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv6) != 0) b6 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv7) != 0) b7 = wbuf[wbx];
+        const int bbase = buf * (kK * kN) + lid;
+        sB[bbase] = b0;
+        sB[bbase + 32] = b1;
+        sB[bbase + 64] = b2;
+        sB[bbase + 96] = b3;
+        sB[bbase + 128] = b4;
+        sB[bbase + 160] = b5;
+        sB[bbase + 192] = b6;
+        sB[bbase + 224] = b7;
+
+        const int c = k / 9;
+        const int rel = k - c * 9;
+        const int ky = rel / 3;
+        const int kx = rel - ky * 3;
+        const int dx = kx - 1;
+        const int dy = ky - 1;
+        // c 可能越界（尾段），但越界元素的 load 由 kv 挡住。
+        const int c2 = c - s0_cn;
+        const bool b_0 = c2 < 0;
+        const int c3 = c2 - s1_cn;
+        const bool b_1 = c3 < 0;
+        const int soff = b_0 ? s0_off : (b_1 ? s1_off : s2_off);
+        const int cc = b_0 ? (s0_c0 + c) : (b_1 ? (s1_c0 + c2) : (s2_c0 + c3));
+        const int per = b_0 ? s0_per : (b_1 ? s1_per : s2_per);
+        const int sh = soff + (dy * Win + dx) * per + cc;
+
+        const int ok0 = kv & pv0 & int(uint(ax0 + dx) < uint(Win)) & int(uint(ay0 + dy) < uint(Hin));
+        const int ok1 = kv & pv1 & int(uint(ax1 + dx) < uint(Win)) & int(uint(ay1 + dy) < uint(Hin));
+        const int ok2 = kv & pv2 & int(uint(ax2 + dx) < uint(Win)) & int(uint(ay2 + dy) < uint(Hin));
+        const int ok3 = kv & pv3 & int(uint(ax3 + dx) < uint(Win)) & int(uint(ay3 + dy) < uint(Hin));
+
+        float16_t a0 = float16_t(0.0), a1 = float16_t(0.0), a2 = float16_t(0.0), a3 = float16_t(0.0);
+        if (ok0 != 0) a0 = tbuf[sh + lin0 * per];
+        if (ok1 != 0) a1 = tbuf[sh + lin1 * per];
+        if (ok2 != 0) a2 = tbuf[sh + lin2 * per];
+        if (ok3 != 0) a3 = tbuf[sh + lin3 * per];
+        const int abase = buf * (kM * kK) + lid;
+        sA[abase] = a0;
+        sA[abase + 32] = a1;
+        sA[abase + 64] = a2;
+        sA[abase + 96] = a3;
+
+        barrier();
+        coopMatLoad(A, sA, buf * (kM * kK), kK, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(B, sB, buf * (kK * kN), kK, gl_CooperativeMatrixLayoutColumnMajor);
+        C = coopMatMulAdd(A, B, C);
+      }
+    } else {
+      // ---- 单源快速路径（32/36 层）：off/per 为常量 → 4 个像素的绝对基址循环外预计算 ----
+      // 地址 = base_j + (dy*Win+dx)*per + c
+      const int pb0 = s0_off + s0_c0 + lin0 * s0_per;
+      const int pb1 = s0_off + s0_c0 + lin1 * s0_per;
+      const int pb2 = s0_off + s0_c0 + lin2 * s0_per;
+      const int pb3 = s0_off + s0_c0 + lin3 * s0_per;
+
+      for (int seg = segBeg; seg < segEnd; ++seg) {
+        const int buf = seg & 1;
+        const int k = (seg << 4) + kkL;
+        const int kv = (k < kAll) ? 1 : 0;
+
+        // ---- B：16 k × 16 n（每 lane 固定 kk，n = r0+2j；相邻 lane 读相邻 k）----
+        const int wb = wb0 + k;
+        float16_t b0 = float16_t(0.0), b1 = float16_t(0.0), b2 = float16_t(0.0), b3 = float16_t(0.0);
+        float16_t b4 = float16_t(0.0), b5 = float16_t(0.0), b6 = float16_t(0.0), b7 = float16_t(0.0);
+        int wbx = wb;
+        if ((kv & nv0) != 0) b0 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv1) != 0) b1 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv2) != 0) b2 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv3) != 0) b3 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv4) != 0) b4 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv5) != 0) b5 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv6) != 0) b6 = wbuf[wbx]; wbx += wstep;
+        if ((kv & nv7) != 0) b7 = wbuf[wbx];
+        const int bbase = buf * (kK * kN) + lid;
+        sB[bbase] = b0;
+        sB[bbase + 32] = b1;
+        sB[bbase + 64] = b2;
+        sB[bbase + 96] = b3;
+        sB[bbase + 128] = b4;
+        sB[bbase + 160] = b5;
+        sB[bbase + 192] = b6;
+        sB[bbase + 224] = b7;
+
+        // ---- A：8 像素 × 16 k ----
+        const int c = k / 9;
+        const int rel = k - c * 9;
+        const int ky = rel / 3;
+        const int kx = rel - ky * 3;
+        const int dx = kx - 1;
+        const int dy = ky - 1;
+        const int sh = (dy * Win + dx) * s0_per + c;
+
+        const int ok0 = kv & pv0 & int(uint(ax0 + dx) < uint(Win)) & int(uint(ay0 + dy) < uint(Hin));
+        const int ok1 = kv & pv1 & int(uint(ax1 + dx) < uint(Win)) & int(uint(ay1 + dy) < uint(Hin));
+        const int ok2 = kv & pv2 & int(uint(ax2 + dx) < uint(Win)) & int(uint(ay2 + dy) < uint(Hin));
+        const int ok3 = kv & pv3 & int(uint(ax3 + dx) < uint(Win)) & int(uint(ay3 + dy) < uint(Hin));
+
+        float16_t a0 = float16_t(0.0), a1 = float16_t(0.0), a2 = float16_t(0.0), a3 = float16_t(0.0);
+        if (ok0 != 0) a0 = tbuf[pb0 + sh];
+        if (ok1 != 0) a1 = tbuf[pb1 + sh];
+        if (ok2 != 0) a2 = tbuf[pb2 + sh];
+        if (ok3 != 0) a3 = tbuf[pb3 + sh];
+        const int abase = buf * (kM * kK) + lid;
+        sA[abase] = a0;
+        sA[abase + 32] = a1;
+        sA[abase + 64] = a2;
+        sA[abase + 96] = a3;
+
+        barrier();
+        coopMatLoad(A, sA, buf * (kM * kK), kK, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(B, sB, buf * (kK * kN), kK, gl_CooperativeMatrixLayoutColumnMajor);
+        C = coopMatMulAdd(A, B, C);
+      }
+    }
+  } else if (((W * H) & 31) == 0 && (Cin & 3) == 0) {
+    // ================= 紧凑 ConvTranspose：按输出像素奇偶类 (cx,cy) 重排 tile =================
+    // 输出像素 x=2XI+cx, y=2YI+cy（子网格 Wc×Hc）。奇偶性决定有效 tap：
+    //   kx = (1-cx)+2b, ky = (1-cy)+2a（a,b∈{0,1}）→ ix = XI+cx-b, iy = YI+cy-a
+    // 每通道只剩 4 个有效 tap：k' = c*4 + a*2 + b（K'=4*Cin，段数 Cin/4）。
+    // tile 映射：class=tile&3（cx=class&1, cy=class>>1），q=tile>>2 为该类内 tile 号；
+    // 类内 8 个像素是子网格空间线性连续的 idx=q*8+r，写回时再散写到 (y*W+x)。
+    // 要求 W*H%32==0（每类恰好 tiles/4 个 tile，无尾部像素）且 Cin%4==0。
+    const int cls = tile & 3;
+    const int cx = cls & 1;
+    const int cy = cls >> 1;
+    const int q = tile >> 2;
+    const int Wc = W >> 1;
+    const int Hc = H >> 1;
+    const int segs = Cin >> 2;
+    const int segBeg = (segs * split) / nsplits;
+    const int segEnd = (segs * (split + 1)) / nsplits;
+
+    // 类内像素 idx = q*8 + r0 + 2j；子网格坐标 XI,YI 增量 +2（Wc>=7）
+    const int idx0 = (q << 3) + r0;
+    int XI0 = idx0 % Wc;
+    int YI0 = idx0 / Wc;
+    int XI1 = XI0 + 2, YI1 = YI0;
+    if (XI1 >= Wc) { XI1 -= Wc; YI1 += 1; }
+    int XI2 = XI1 + 2, YI2 = YI1;
+    if (XI2 >= Wc) { XI2 -= Wc; YI2 += 1; }
+    int XI3 = XI2 + 2, YI3 = YI2;
+    if (XI3 >= Wc) { XI3 -= Wc; YI3 += 1; }
+    // 线性基准（单源，s0_per 常量）：lin_j = (YI*Win + XI) * per
+    const int lin0 = (YI0 * Win + XI0) * s0_per;
+    const int lin1 = (YI1 * Win + XI1) * s0_per;
+    const int lin2 = (YI2 * Win + XI2) * s0_per;
+    const int lin3 = (YI3 * Win + XI3) * s0_per;
+    // 边界：ix = XI + cx - b, iy = YI + cy - a；预加 cx/cy。
+    const int bx0 = XI0 + cx, by0 = YI0 + cy;
+    const int bx1 = XI1 + cx, by1 = YI1 + cy;
+    const int bx2 = XI2 + cx, by2 = YI2 + cy;
+    const int bx3 = XI3 + cx, by3 = YI3 + cy;
+
+    // B：k' = seg*16 + kk → c = seg*4 + (kk>>2)，rem=kk&3 → a=rem>>1, b=rem&1
+    const int rem = kkL & 3;
+    const int aTap = rem >> 1;
+    const int bTap = rem & 1;
+    const int kpos = ((1 - cy) + 2 * aTap) * 4 + (1 - cx) + 2 * bTap;
+    const int wb0 = w_off + (((kkL >> 2) * Cout + n_off + r0) << 4) + kpos;
+    const int wstep = 32;
+    const int wsegstep = Cout << 6;   // 4 通道 → 4*Cout*16
+    const int acbase = s0_off + s0_c0 + ((cy - aTap) * Win + (cx - bTap)) * s0_per;
+
+    for (int seg = segBeg; seg < segEnd; ++seg) {
+      const int buf = seg & 1;
+
+      // ---- B ----
+      const int wb = wb0 + seg * wsegstep;
+      float16_t b0 = float16_t(0.0), b1 = float16_t(0.0), b2 = float16_t(0.0), b3 = float16_t(0.0);
+      float16_t b4 = float16_t(0.0), b5 = float16_t(0.0), b6 = float16_t(0.0), b7 = float16_t(0.0);
+      int wbx = wb;
+      if (nv0 != 0) b0 = wbuf[wbx]; wbx += wstep;
+      if (nv1 != 0) b1 = wbuf[wbx]; wbx += wstep;
+      if (nv2 != 0) b2 = wbuf[wbx]; wbx += wstep;
+      if (nv3 != 0) b3 = wbuf[wbx]; wbx += wstep;
+      if (nv4 != 0) b4 = wbuf[wbx]; wbx += wstep;
+      if (nv5 != 0) b5 = wbuf[wbx]; wbx += wstep;
+      if (nv6 != 0) b6 = wbuf[wbx]; wbx += wstep;
+      if (nv7 != 0) b7 = wbuf[wbx];
+      const int bbase = buf * (kK * kN) + lid;
+      sB[bbase] = b0;
+      sB[bbase + 32] = b1;
+      sB[bbase + 64] = b2;
+      sB[bbase + 96] = b3;
+      sB[bbase + 128] = b4;
+      sB[bbase + 160] = b5;
+      sB[bbase + 192] = b6;
+      sB[bbase + 224] = b7;
+
+      // ---- A：4 个有效 tap / 通道 ----
+      const int abase = acbase + (seg << 2) + (kkL >> 2);
+      const int ok0 = int(uint(bx0 - bTap) < uint(Win)) & int(uint(by0 - aTap) < uint(Hin));
+      const int ok1 = int(uint(bx1 - bTap) < uint(Win)) & int(uint(by1 - aTap) < uint(Hin));
+      const int ok2 = int(uint(bx2 - bTap) < uint(Win)) & int(uint(by2 - aTap) < uint(Hin));
+      const int ok3 = int(uint(bx3 - bTap) < uint(Win)) & int(uint(by3 - aTap) < uint(Hin));
+      float16_t a0 = float16_t(0.0), a1 = float16_t(0.0), a2 = float16_t(0.0), a3 = float16_t(0.0);
+      if (ok0 != 0) a0 = tbuf[abase + lin0];
+      if (ok1 != 0) a1 = tbuf[abase + lin1];
+      if (ok2 != 0) a2 = tbuf[abase + lin2];
+      if (ok3 != 0) a3 = tbuf[abase + lin3];
+      const int abaseS = buf * (kM * kK) + lid;
+      sA[abaseS] = a0;
+      sA[abaseS + 32] = a1;
+      sA[abaseS + 64] = a2;
+      sA[abaseS + 96] = a3;
+
+      barrier();
+      coopMatLoad(A, sA, buf * (kM * kK), kK, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(B, sB, buf * (kK * kN), kK, gl_CooperativeMatrixLayoutColumnMajor);
+      C = coopMatMulAdd(A, B, C);
+    }
+
+    // 写回像素：r=lid/4 → 类内 idx=q*8+r → (x,y)=(2*(idx%Wc)+cx, 2*(idx/Wc)+cy)
+    const int rw = lid >> 2;
+    const int iw = (q << 3) + rw;
+    const int xw = iw % Wc;
+    const int yw = iw / Wc;
+    outPr = (2 * yw + cy) * W + 2 * xw + cx;
+    outPrOk = true;
+  } else {
+    // ================= ConvTranspose 4x4 s2 p1（kDim=4 移位，c = seg）=================
+    const int segs = Cin;
+    const int segBeg = (segs * split) / nsplits;
+    const int segEnd = (segs * (split + 1)) / nsplits;
+    const int kx = kkL & 3;
+    const int ky = kkL >> 2;
+    const int dx = 1 - kx;
+    const int dy = 1 - ky;
+    const int wb0 = w_off + (n_off + r0) * 16 + kkL;
+    const int wstep = 32;                 // n → n+2 → +2*16
+    const int aconst = s0_off + s0_c0;
+
+    for (int seg = segBeg; seg < segEnd; ++seg) {
+      const int buf = seg & 1;
+
+      // ---- B：w[(c=seg)*Cout + n][kk] ----
+      const int wb = wb0 + seg * (Cout * 16);
+      float16_t b0 = float16_t(0.0), b1 = float16_t(0.0), b2 = float16_t(0.0), b3 = float16_t(0.0);
+      float16_t b4 = float16_t(0.0), b5 = float16_t(0.0), b6 = float16_t(0.0), b7 = float16_t(0.0);
+      int wbx = wb;
+      if (nv0 != 0) b0 = wbuf[wbx]; wbx += wstep;
+      if (nv1 != 0) b1 = wbuf[wbx]; wbx += wstep;
+      if (nv2 != 0) b2 = wbuf[wbx]; wbx += wstep;
+      if (nv3 != 0) b3 = wbuf[wbx]; wbx += wstep;
+      if (nv4 != 0) b4 = wbuf[wbx]; wbx += wstep;
+      if (nv5 != 0) b5 = wbuf[wbx]; wbx += wstep;
+      if (nv6 != 0) b6 = wbuf[wbx]; wbx += wstep;
+      if (nv7 != 0) b7 = wbuf[wbx];
+      const int bbase = buf * (kK * kN) + lid;
+      sB[bbase] = b0;
+      sB[bbase + 32] = b1;
+      sB[bbase + 64] = b2;
+      sB[bbase + 96] = b3;
+      sB[bbase + 128] = b4;
+      sB[bbase + 160] = b5;
+      sB[bbase + 192] = b6;
+      sB[bbase + 224] = b7;
+
+      // ---- A：sx=x+1-kx, sy=y+1-ky；仅 sx,sy 偶时有效 → ix=sx>>1, iy=sy>>1 ----
+      const int sx0 = x0 + dx, sy0 = y0 + dy;
+      const int sx1 = x1 + dx, sy1 = y1 + dy;
+      const int sx2 = x2 + dx, sy2 = y2 + dy;
+      const int sx3 = x3 + dx, sy3 = y3 + dy;
+      const int ok0 = pv0 & int(((x0 ^ kx) & 1) != 0) & int(((y0 ^ ky) & 1) != 0) &
+                       int(uint(sx0 >> 1) < uint(Win)) & int(uint(sy0 >> 1) < uint(Hin));
+      const int ok1 = pv1 & int(((x1 ^ kx) & 1) != 0) & int(((y1 ^ ky) & 1) != 0) &
+                       int(uint(sx1 >> 1) < uint(Win)) & int(uint(sy1 >> 1) < uint(Hin));
+      const int ok2 = pv2 & int(((x2 ^ kx) & 1) != 0) & int(((y2 ^ ky) & 1) != 0) &
+                       int(uint(sx2 >> 1) < uint(Win)) & int(uint(sy2 >> 1) < uint(Hin));
+      const int ok3 = pv3 & int(((x3 ^ kx) & 1) != 0) & int(((y3 ^ ky) & 1) != 0) &
+                       int(uint(sx3 >> 1) < uint(Win)) & int(uint(sy3 >> 1) < uint(Hin));
+      const int ac = aconst + seg;
+      float16_t a0 = float16_t(0.0), a1 = float16_t(0.0), a2 = float16_t(0.0), a3 = float16_t(0.0);
+      if (ok0 != 0) a0 = tbuf[ac + ((sy0 >> 1) * Win + (sx0 >> 1)) * s0_per];
+      if (ok1 != 0) a1 = tbuf[ac + ((sy1 >> 1) * Win + (sx1 >> 1)) * s0_per];
+      if (ok2 != 0) a2 = tbuf[ac + ((sy2 >> 1) * Win + (sx2 >> 1)) * s0_per];
+      if (ok3 != 0) a3 = tbuf[ac + ((sy3 >> 1) * Win + (sx3 >> 1)) * s0_per];
+      const int abase = buf * (kM * kK) + lid;
+      sA[abase] = a0;
+      sA[abase + 32] = a1;
+      sA[abase + 64] = a2;
+      sA[abase + 96] = a3;
+
+      barrier();
+      coopMatLoad(A, sA, buf * (kM * kK), kK, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(B, sB, buf * (kK * kN), kK, gl_CooperativeMatrixLayoutColumnMajor);
+      C = coopMatMulAdd(A, B, C);
+    }
+  }
+
+  coopMatStore(C, sC, 0, kN, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+
+  // ---- 写回：split>1 时写 f32 部分和（交给 reduce）；否则 +bias → (+res) → PReLU → f16 ----
+  const int r = lid / 4;
+  const int nc0 = (lid % 4) * 4;
+  if (outPrOk) {
+    for (int j = 0; j < 4; ++j) {
+      int n = nc0 + j;
+      if (n_off + n < Cout) {
+        if (nsplits > 1) {
+          pbuf[(split * npix + outPr) * Cout + (n_off + n)] = float(sC[r * kN + n]);
+        } else {
+          float x = float(sC[r * kN + n]) + float(wbuf[b_off + n_off + n]);
+          if (res_off >= 0) {
+            x += float(tbuf[res_off + outPr * res_per + (n_off + n)]);
+          }
+          float p = float(wbuf[p_off + n_off + n]);
+          x = (x < 0.0) ? p * x : x;
+          tbuf[dst_off + outPr * Cout + (n_off + n)] = float16_t(x);
+        }
+      }
+    }
+  }
+}

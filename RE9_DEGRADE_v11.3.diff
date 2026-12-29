@@ -1,0 +1,156 @@
+--- xmx-framegen/src/main.cpp
++++ xmx-framegen-re9/src/main.cpp
+@@ -1458,6 +1458,35 @@
+     check(g.backoff_level == 2 && g.backoff_probe_fails == 1 && g.BackoffLeft(7.0) > 2.5,
+           "F3: soft reset in level2 keeps level2 + remaining");
+     fprintf(f, "[F3] soft reset keeps/escalates GPU-bound backoff (probe fail → 5s hold)\n");
++  }
++
++  // F4) [re9-degrade v11.3] 原生直通后的「短探测」状态机：BeginProbe level2→level1；
++  //     ProbeFailNow 一对失败→level2 且 hold 按 fails 指数升级（5→10→20→20…）。
++  {
++    LowfpsGovernor g;
++    g.UpdateGuard(0.0, 50.0);
++    LowfpsWindow w;
++    w.pairs = 40; w.frames = 90; w.dropped = 60; w.win_sec = 2.0; w.src_fps = 50.0;
++    w.display_hz = 120.0; w.presblk_ms = 0.0; w.steps_ms = 48.0; w.out_fps = 45.0;
++    g.ObserveWindow(2.0, w);  // level2 hold 2.5
++    g.BeginProbe(4.52);
++    check(g.backoff_level == 1 && g.backoff_probe && g.BackoffLeft(4.52) == 2.5,
++          "F4: level2 到期 → BeginProbe level1 (2x, 2.5s 上限)");
++    check(g.ProbeFailNow(4.60) && g.backoff_level == 2 && g.backoff_probe_fails == 1 &&
++              g.BackoffLeft(4.60) == 5.0,
++          "F4: 一对 pair 慢 → ProbeFailNow → level2 hold 5s");
++    check(!g.ProbeFailNow(4.61), "F4: ProbeFailNow level2 时 no-op");
++    g.BeginProbe(9.61);
++    check(g.ProbeFailNow(9.70) && g.backoff_probe_fails == 2 &&
++              g.BackoffLeft(9.70) == 10.0,
++          "F4: 第 2 次失败 → hold 10s");
++    g.BeginProbe(19.71);
++    g.ProbeFailNow(19.80);
++    g.BeginProbe(39.81);
++    g.ProbeFailNow(39.90);
++    check(g.backoff_level == 2 && g.backoff_probe_fails == 4 && g.BackoffLeft(39.90) == 20.0,
++          "F4: 封顶 20s");
++    fprintf(f, "[F4] short probe: BeginProbe / one-pair ProbeFailNow → level2 5→10→20s\n");
+   }
+ 
+   // G) 重放：installed log 62328 螺旋段 / 62525 AUTO=0 段（src=真源到达下界；压力=日志原值）。
+@@ -2589,6 +2618,10 @@
+ 
+   MSG msg{};
+   bool running = true;
++  // [re9-degrade v11.3] GPU 饱和退避（level2）= 真·原生直出：overlay 隐藏、停 Grab/RenderPair/present。
++  bool nativeBypassActive = false;
++  // 短探测判据：2x 探测对 pair_wall 超过它 → 立刻 ProbeFailNow 回原生直通（好段 pair 4–6ms，坏段 35–55ms）。
++  const double re9ShortProbeMs = EnvDouble("XMX_RE9_SHORT_PROBE_MS", 25.0);
+   // [batch-a-4] 重建失败/GPU stall → 不再直接 break（=进程退出）：主循环顶部门做指数退避重试，
+   // 期间消息泵照常（Ctrl+Alt+Q 仍有效）；连续 12 次失败才放弃退出（保留最后兜底）。
+   bool rebuild_due = false;
+@@ -2809,6 +2842,52 @@
+         Sleep(10);
+         continue;
+       }
++    }
++
++    // ================= [re9-degrade v11.3] GPU 饱和退避 = 真·原生直出 =================
++    // v11.2 的 level2 是「1x 经 overlay 重呈」：实测 52–58fps、p90 19–25ms，源 56–60 → 掉 5–10%
++    // 且间隔抖动，用户体感「掉到 1x 很卡」反而比原生差。现在 level2 直接隐藏 overlay、停
++    // Grab/RenderPair/present，让游戏自己上屏（= F 关闭的「走原生画面」路径，但不改 g_fg_on/config）。
++    // hold 到期 → 恢复 overlay 做「短探测」：给一对 2x，pair_wall>25ms 立刻 ProbeFailNow 回原生
++    // （hold 继续 2.5→5→10→20s 指数升级）；整窗判据仍作兜底。
++    if (g_fg_on && gov.backoff_level == 2) {
++      const double tn = NowSeconds();
++      if (!nativeBypassActive) {
++        nativeBypassActive = true;
++        const int pendingFreed = release_pending_frames();
++        renderer.ResetHistory();
++        prev_hold_tex = -1;
++        ShowWindow(hwnd, SW_HIDE);
++        Logf("[re9-degrade] 进入原生直通：level2 退避 → 隐藏 overlay，停 Grab/RenderPair/present（归还 pending %d，在途 rel=%d，hold 剩 %.1fs）",
++             pendingFreed, rel_n, gov.BackoffLeft(tn));
++      }
++      pause_housekeeping(tn);  // 只回收在途 present 的 WGC 纹理（/auto_tick）；无渲染不产生新 rel
++      if (tn >= gov.backoff_until) {
++        nativeBypassActive = false;
++        if (!g_hide_overlay) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++        focus_reset_runtime(tn, /*keep_gpu_backoff=*/true);
++        gov.BeginProbe(tn);
++        stall_win_t0 = 0.0;
++        stall_win_n = 0;
++        stall_win_ignore_until = tn + 2.0;
++        stall_grace_until = tn + 1.5;
++        lastFocusLogT = 0.0;
++        Logf("[re9-degrade] 原生直通结束 → 2x 短探测（pair>%.0f ms 立刻退回；hold 探测失败=%d）",
++             re9ShortProbeMs, gov.backoff_probe_fails);
++        // 继续走本轮正常采集/渲染
++      } else {
++        if (tn - last_stats > 0.5) {
++          last_stats = tn;
++          update_stats(0.0);
++        }
++        Sleep(1);
++        continue;
++      }
++    } else if (nativeBypassActive) {
++      // 退避被外部 Reset / 失焦 / toggle 清掉 → 把 overlay 恢复回来
++      nativeBypassActive = false;
++      if (g_fg_on && !g_hide_overlay) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++      Logf("[re9-degrade] 原生直通退出（backoff_level=%d）", gov.backoff_level);
+     }
+ 
+     // ================= [present-stall] 呈现阻塞看门狗 =================
+@@ -3268,6 +3347,17 @@
+                    double(renderer.last_presblk_ms()), double(renderer.last_acquire_ms()),
+                    gov.backoff_level, gov.backoff_level == 2 ? " (1x 直通)" : " (frames=2)",
+                    gov.cfg.backoff_hold_s);
++            }
++            // [re9-degrade v11.3] 短探测：只给「一对」2x 的机会；pair wall 一慢（>25ms）立即认输，
++            //   下一个循环顶部进入原生直通。原来要等 2s 窗判定 → 28–44fps 的 2s 掉档。
++            if (gov.backoff_level == 1 && gov.backoff_probe && frames >= 2 &&
++                pair_wall_ms > re9ShortProbeMs) {
++              if (gov.ProbeFailNow(NowSeconds())) {
++                ++lowfps_backoff_events;
++                Logf("[re9-degrade] 2x 短探测失败: pair %.1f ms > %.0f → level=2，hold %.1fs，探测失败=%d",
++                     pair_wall_ms, re9ShortProbeMs, gov.BackoffLeft(NowSeconds()),
++                     gov.backoff_probe_fails);
++              }
+             }
+           }
+           // [present-stall] 逐对看门狗：单对「呈现」墙钟 >100ms → 标记复位；
+--- xmx-framegen/src/lowfps_governor.h
++++ xmx-framegen-re9/src/lowfps_governor.h
+@@ -211,6 +211,33 @@
+     return false;
+   }
+ 
++  // [re9-degrade v11.3] 原生直通（level2）到期 → 开始一次「短探测」：level2 → level1(2x)，
++  //   上限 backoff_hold_s(2.5s)。配合 main 的「单对 pair_wall>阈值 立即 ProbeFailNow」用：
++  //   探测通常只持续 1 对（~几十 ms），不再整窗 2s 掉到 40fps。
++  void BeginProbe(double now) {
++    if (backoff_level != 2) return;
++    backoff_level = 1;
++    backoff_probe = true;
++    backoff_until = now + cfg.backoff_hold_s;
++    cad.Reset();
++  }
++
++  // [re9-degrade v11.3] 短探测一对就失败 → 直接回 level2，按 probe_fails 指数升级 hold
++  //   （2.5→5→10→20s 封顶），不等 2s 窗判定。返回 true 表示确实从探测转回了 level2。
++  bool ProbeFailNow(double now) {
++    if (backoff_level != 1 || !backoff_probe) return false;
++    backoff_probe_fails = std::min(backoff_probe_fails + 1, 8);
++    const int sh = std::min(backoff_probe_fails, 4);
++    const double hold = std::min(cfg.backoff_hold_max_s, cfg.backoff_hold_s * double(1 << sh));
++    backoff_level = 2;
++    backoff_reason = kBoWinLag;
++    ++backoff_count;
++    backoff_until = now + hold;
++    backoff_probe = false;
++    cad.Reset();
++    return true;
++  }
++
+   // 分数节拍滞回（见 cfg.frac_* 注释）
+   void UpdateFracMode(double now, double src_fps) {
+     if (!cfg.frac_hysteresis) {

@@ -1,0 +1,339 @@
+--- xmx-framegen/src/main.cpp (main v11.9)
++++ xmx-framegen-flicker/src/main.cpp (flicker candidate)
+@@ -1097,6 +1097,11 @@
+   return fails == 0 ? 0 : 1;
+ }
+ 
++// [flicker-fix 2026-12-21] 用户 live A/B 反馈「闪动确实变少了」→ XMX_LOWFPS_T_PAIR 默认开。
++//   XMX_LOWFPS_3X_CEIL=90：2×src_EMA ≥ 90 → 固定 2x（不高帧硬补 ×3）；< 90 → 现有分数节拍。
++static constexpr bool kLowfpsTPairDefault = true;
++static constexpr double kLowfps3xCeilDefault = 90.0;
++
+ // ---- [lowfps-fix] 防螺旋策略自测：--lowfps-selftest [--lowfps-selftest-out <txt>] ----------
+ // 不建窗口/不碰 GPU/不占单实例锁。覆盖：60fps 不变、真源分档 cap、guard 滞回、pair 级/窗级退避、
+ // level2(1x) 升级与逐级恢复、以及从 installed log 重建的 62328 螺旋段 / 62525 AUTO=0 段窗口重放。
+@@ -1579,6 +1584,153 @@
+     fprintf(f, "[H] srcpause: incident (pair 407.9/acq 400.7) → pause, backoff=0; "
+                "low-fps (acq 15–30) → level1 intact; extreme stall 725.1/acq 17.2 → pause; "
+                "switch off → level1\n");
++  }
++
++  // I) [flicker-fix 2026-12-21] XMX_LOWFPS_T_PAIR 默认开 + XMX_LOWFPS_3X_CEIL=90 规则。
++  //    ceil: 2×src_EMA < 90（src EMA<45）→ 分数节拍（×3）；≥90（src EMA≥45）→ 固定 2x。
++  {
++    check(kLowfpsTPairDefault,
++          "I: XMX_LOWFPS_T_PAIR must default ON (user-verified flicker fix, live A/B)");
++    check(std::fabs(kLowfps3xCeilDefault - 90.0) < 1e-9, "I: XMX_LOWFPS_3X_CEIL default must be 90");
++    LowfpsPolicyConfig c;
++    LowfpsApply3xCeil(c, kLowfps3xCeilDefault);
++    check(std::fabs(c.frac_enter_fps - 45.0) < 1e-9 && std::fabs(c.frac_exit_fps - 45.5) < 1e-9,
++          "I: ceil 90 → enter<45.0 fps / exit>=45.5 fps");
++    const double keep2x[] = {59.0, 55.0, 50.0, 48.0, 46.0, 45.5, 45.0};
++    for (double fps : keep2x) {
++      LowfpsGovernor g;
++      g.cfg = c;
++      g.UpdateGuard(0.0, fps);
++      double t = 0.0;
++      int bad = 0, three = 0;
++      for (int i = 0; i < 240; ++i) {
++        const LowfpsDecision d = g.Decide(t, 1000.0 / fps, fps, D);
++        if (i >= 60) {
++          if (d.frames != 2) ++bad;
++          if (d.frames == 3) ++three;
++        }
++        t += 1000.0 / fps / 1000.0;
++      }
++      check(bad == 0 && three == 0 && !g.frac_on,
++            "I: src EMA >=45 (2x predicted >=90) must stay fixed 2x");
++      fprintf(f, "[I2x] src=%5.1f → fixed 2x: bad=%d 3x=%d frac_on=%d (2x predicted %.1f)\n",
++              fps, bad, three, (int)g.frac_on, 2.0 * fps);
++    }
++    {
++      LowfpsGovernor g;
++      g.cfg = c;
++      g.UpdateGuard(0.0, 44.0);
++      double t = 0.0, sum = 0.0, on_at = -1.0;
++      int n = 0, three = 0;
++      for (int i = 0; i < 240; ++i) {
++        const LowfpsDecision d = g.Decide(t, 1000.0 / 44.0, 44.0, D);
++        if (i >= 60) {
++          sum += d.frames; ++n;
++          if (d.frames == 3) ++three;
++        }
++        if (g.frac_on && on_at < 0.0) on_at = t;
++        t += 0.02;
++      }
++      const double avg = sum / n;
++      check(g.frac_on && on_at >= 0.48 && on_at <= 0.56,
++            "I: 44fps (2x=88<90) must enter fractional cadence after ~0.5s (fast enter hold)");
++      check(std::fabs(avg - (1000.0 / 44.0) * 0.98 / D) <= 0.02 && three > 0,
++            "I: 44fps fractional cadence must fill 117.6fps (2/3)");
++      fprintf(f, "[I3x] 44fps → frac_on at %.2fs; avg=%.3f (expect %.3f); 3x pairs=%d\n",
++              on_at, avg, (1000.0 / 44.0) * 0.98 / D, three);
++    }
++    {
++      LowfpsGovernor g;
++      g.cfg = c;
++      g.UpdateGuard(0.0, 44.9);
++      double t = 0.0;
++      bool prev = g.frac_on;
++      int sw = 0;
++      for (int i = 0; i < 600; ++i) {
++        const double fps = (i % 10 < 5) ? 44.9 : 45.2;
++        g.Decide(t, 1000.0 / fps, fps, D);
++        if (g.frac_on != prev) {
++          ++sw;
++          prev = g.frac_on;
++        }
++        t += 0.02;
++      }
++      check(sw <= 1, "I: 44.9/45.2 EMA jitter must not oscillate frac (≤1 transition: into frac once)");
++      fprintf(f, "[Ihyst] 44.9/45.2 alternating x600 → frac toggles=%d frac_on=%d\n", sw,
++              (int)g.frac_on);
++    }
++    {
++      // [flicker-fix] live 00:49 实测：源 EMA（0.8/0.2 每帧）在 45.5 附近抖动 → frac_exit 的 2s hold
++      //   攒不满（src EMA 47→50.8→52.7 仍 frac_on=1）。ceil 模式判据改用 τ=1s 慢平滑后应能退出。
++      LowfpsGovernor g;
++      g.cfg = c;
++      g.UpdateGuard(0.0, 44.0);
++      double t = 0.0;
++      for (int i = 0; i < 100; ++i) {
++        g.Decide(t, 1000.0 / 44.0, 44.0, D);
++        t += 0.02;
++      }
++      const bool entered = g.frac_on;
++      bool prev = g.frac_on;
++      int toggles = 0;
++      for (int i = 0; i < 800; ++i) {
++        const double f = ((i / 3) % 2) ? 50.0 : 43.0;  // jitter around 46.5 every ~0.12s
++        g.Decide(t, 1000.0 / f, f, D);
++        if (g.frac_on != prev) {
++          ++toggles;
++          prev = g.frac_on;
++        }
++        t += 0.02;
++      }
++      check(entered, "I: 44fps must enter frac before the smoothing jitter test");
++      check(toggles >= 1 && !g.frac_on,
++            "I: raw src EMA jitter around 45.5 must still exit frac via the τ=1s slow EMA");
++      fprintf(f, "[Islow] 44fps → frac_on; then 43/50 jitter x800 → toggles=%d frac_on=%d\n",
++              toggles, (int)g.frac_on);
++    }
++    {
++      LowfpsPolicyConfig c0;
++      LowfpsApply3xCeil(c0, 0.0);
++      check(std::fabs(c0.frac_enter_fps - 59.5) < 1e-9 &&
++                std::fabs(c0.frac_exit_fps - 60.0) < 1e-9,
++            "I: ceil=0 must keep legacy enter 59.5 / exit 60");
++      LowfpsGovernor g;
++      g.cfg = c0;
++      g.UpdateGuard(0.0, 50.0);
++      double t = 0.0;
++      int non2 = 0;
++      for (int i = 0; i < 240; ++i) {
++        const LowfpsDecision d = g.Decide(t, 0.02, 50.0, D);
++        if (i >= 60 && d.frames != 2) ++non2;
++        t += 0.02;
++      }
++      check(g.frac_on && non2 > 0, "I: ceil=0 → 50fps falls back to legacy fractional cadence");
++      fprintf(f, "[Ioff] ceil=0 → enter %.1f exit %.1f; 50fps frac_on=%d non2=%d\n",
++              c0.frac_enter_fps, c0.frac_exit_fps, (int)g.frac_on, non2);
++    }
++    fprintf(f, "[I] T_PAIR default ON; 3X_CEIL default 90 (2x predicted >=90 → fixed 2x)\n");
++  }
++
++  // J) [flicker-fix 2026-12-21] v11.9 live 高负载启动卡 depth1 的修复：
++  //    depth1 慢(20fps) → 1s 窗<20 → present-stall soft reset 500ms → srcgap 300–440ms → srcpause grace 6s
++  //    每 4–5s 续期 → 窗级 ObserveWindow 永远被 grace 跳过 → 从不 level2 → 从不 depth3（70s 卡 20fps）。
++  //    修：watchdog（逐对 1s 窗 / worker阻塞 / 2s 窗）在 srcpause grace 内也静默（原来只看 2.5s srcgap grace）。
++  {
++    check(LowfpsStallWatchdogSuppressed(3.0, 2.5, 6.0),
++          "J: present-stall watchdog must be silent inside the srcpause grace");
++    check(!LowfpsStallWatchdogSuppressed(6.1, 2.5, 6.0),
++          "J: watchdog re-arms after the srcpause grace expires");
++    // grace 到期后，live 那一窗 (out 40 / src 48 / avg frames 2) 必须照常 severe → level2（→短探测→depth3）。
++    LowfpsGovernor g;
++    g.UpdateGuard(0.0, 48.0);
++    LowfpsWindow w;
++    w.pairs = 40; w.frames = 80; w.dropped = 54; w.win_sec = 2.0; w.src_fps = 48.0;
++    w.display_hz = 120.0; w.presblk_ms = 0.0; w.steps_ms = 48.0; w.out_fps = 40.0;
++    const int why = g.ObserveWindow(10.0, w);
++    check(why == kBoWinOut && g.backoff_level == 2,
++          "J: high-load low-out window after grace → level2 (then depth3 probe chain)");
++    fprintf(f, "[J] watchdog suppressed in grace (t=3<6), re-armed at 6.1; live-like window out40/src48 → why=%d level=%d\n",
++            why, g.backoff_level);
+   }
+ 
+   // G) 重放：installed log 62328 螺旋段 / 62525 AUTO=0 段（src=真源到达下界；压力=日志原值）。
+@@ -1950,6 +2102,7 @@
+     int t_mode = 3;
+     bool lowfps_auto = true;
+     bool lowfps_trace = false;
++    bool lowfps_t_pair = false;  // [flicker-fix] 分数节拍 t 用「对周期 EMA」而不是源到达 EMA（A/B；默认关）
+     uint32_t lowfps_cap = 4;
+     bool lowfps_gate = true;
+     bool lowfps_backoff = false;
+@@ -1962,6 +2115,7 @@
+     pacing.t_mode = EnvInt("XMX_T_MODE", 3) == 0 ? 0 : 3;  // 只留 0（旧）与 3（默认）
+     pacing.lowfps_auto = EnvFlag("XMX_LOWFPS_AUTO", true);
+     pacing.lowfps_trace = EnvFlag("XMX_LOWFPS_TRACE", false);
++    pacing.lowfps_t_pair = EnvFlag("XMX_LOWFPS_T_PAIR", kLowfpsTPairDefault);
+     pacing.lowfps_cap = static_cast<uint32_t>(std::clamp(
+         EnvInt("XMX_LOWFPS_CAP", static_cast<int>(Renderer::kMaxPresentFrames)), 2,
+         static_cast<int>(Renderer::kMaxPresentFrames)));
+@@ -2028,6 +2182,15 @@
+            gov.cfg.frac_enter_fps, gov.cfg.frac_exit_fps, gov.cfg.frac_enter_hold_s,
+            gov.cfg.frac_exit_hold_s, gov.cfg.frac_fixed2_min_fps,
+            pf <= 0.0 ? "0(旧行为)" : (pf == 59.5 ? "默认59.5" : "自定义"));
++    }
++    // [flicker-fix 2026-12-21] XMX_LOWFPS_3X_CEIL（默认 90）：2×src_EMA≥90 → 固定 2x；<90 才用分数节拍（×3）。
++    //   判据是「2×源 EMA 的预测输出」不是切换后的 out；+0.5fps 滞回 + 既有 0.8s/2s hold 防抖。0 = 关（回旧门槛）。
++    {
++      const double c3 = EnvDouble("XMX_LOWFPS_3X_CEIL", kLowfps3xCeilDefault);
++      LowfpsApply3xCeil(gov.cfg, c3);
++      Logf("[pacing] 3x ceiling=%.1f fps（2×src_EMA<ceil 才分数节拍；≥ → 固定 2x）→ enter<%.1f / exit>=%.1f fps | slowτ=%.1fs hold=%.1f/%.1fs | XMX_LOWFPS_3X_CEIL 可调，0=关",
++           c3, gov.cfg.frac_enter_fps, gov.cfg.frac_exit_fps, gov.cfg.frac_src_tau_s,
++           gov.cfg.frac_enter_hold_s, gov.cfg.frac_exit_hold_s);
+     }
+     // [pace-smooth] 目标余量 A/B：XMX_PACE_HEADROOM（默认 0.98 → 目标 117.6fps）。调低（如 0.94）
+     //   给 FIFO/queue_mu_ 更多松弛，看能否减少等锁/等图停顿时被 drain 掉的帧。
+@@ -3399,9 +3562,14 @@
+         //   所以 2 帧也按 i*D/dt；60fps@120Hz 时 D/dt=0.5，与旧 t 完全相同。
+         //   若被 kMaxPresentFrames 截顶（15–19fps，raw>6）：dt 填不满 n 个槽 → 改用 t_step=1/n
+         //   （t_i=i/n 把整个源间隔均分，避免最后一步从 i*D/dt 猛跳到 1）。
++        // [flicker-fix] XMX_LOWFPS_T_PAIR=1：t 用「对周期 EMA」ema_pair_ms（实际交付节拍 25.4ms）
++        //   而不是源到达 EMA（22.9ms）。live v11.9：t_step=D/dt_ema=0.367 但实际对周期 25.42ms
++        //   → 显示槽 i 的相位应为 i·8.333/25.42=0.328；用 EMA 让 t 系统性偏大 ~11%（0.364 vs 0.328）。
++        //   默认 0 = 旧行为（不动 n）。
++        const bool t_pair_ok = pacing.lowfps_t_pair && ema_pair_ms > 4.0;
+         const double lowfps_t_dt = (lowfps_cad.last_capped && frames >= 2)
+                                        ? double(frames) * disp_ms
+-                                       : lowfps_dt_ms;
++                                       : (t_pair_ok ? ema_pair_ms : lowfps_dt_ms);
+         renderer.set_t_mode(0);
+         renderer.set_timing(static_cast<float>(lowfps_t_dt), 1000.0f / static_cast<float>(display_hz));
+       } else {
+@@ -3413,9 +3581,10 @@
+       }
+       if (pacing.lowfps_trace && lowfps_drive) {
+         // 验证用：dt → frames → t 序列（与 RecordPresentCommands 同式，t_base=0）
++        const bool t_pair_ok = pacing.lowfps_t_pair && ema_pair_ms > 4.0;
+         const double lowfps_t_dt = (lowfps_cad.last_capped && frames >= 2)
+                                        ? double(frames) * disp_ms
+-                                       : lowfps_dt_ms;
++                                       : (t_pair_ok ? ema_pair_ms : lowfps_dt_ms);
+         const float dtf = static_cast<float>(lowfps_t_dt);
+         const float Df = 1000.0f / static_cast<float>(display_hz);
+         char tb[160];
+@@ -3559,7 +3728,7 @@
+           //   绝对「渲染 fps<20」窗判据关闭（32–40fps 源上它必然反复误触发 → 软复位/rebuild 循环）。
+           if (stall_wd_on) {
+             const double tW = NowSeconds();
+-            if (tW < stall_srcgap_until) {
++            if (LowfpsStallWatchdogSuppressed(tW, stall_srcgap_until, srcpause_grace_until)) {
+               // 源帧大空档后的 grace：重新开窗，不判 stall。
+               stall_streak = 0;
+               stall_win_t0 = tW;
+@@ -3936,7 +4105,8 @@
+             }
+             // [present-stall] worker 的 vkQueuePresentKHR 阻塞 max > 阈值 → 标记复位
+             //   [lowfps-stability] srcgap grace 内不判；低帧时阈值按源帧间隔/frames 放宽。
+-            if (stall_wd_on && !stall_reset_due && now >= stall_srcgap_until) {
++            if (stall_wd_on && !stall_reset_due && now >= stall_srcgap_until &&
++                now >= srcpause_grace_until) {
+               const double wblkEff = stall_block_eff_ms(frames);
+               if (ps.wblk_max_ms > wblkEff) {
+                 Logf("[present-stall] worker阻塞 max %.1f ms > %.0f ms（avg %.1f, n=%u；源EMA %.1f fps frames=%u lowfps=%d）→ 标记复位",
+@@ -3958,7 +4128,7 @@
+         //   [lowfps-stability] 低帧（源 EMA<50 / frac_on / guard / backoff）时绝对 20fps 判据关闭；
+         //   srcgap grace 内不判。
+         if (stall_wd_on && fps < 20.0 && now > stall_win_ignore_until && !stall_reset_due &&
+-            now >= stall_srcgap_until) {
++            now >= stall_srcgap_until && now >= srcpause_grace_until) {
+           if (stall_lowfps_now()) {
+             ++stall_suppressed;
+             if (now - stall_suppress_log_t > 2.0) {
+--- xmx-framegen/src/lowfps_governor.h (main v11.9)
++++ xmx-framegen-flicker/src/lowfps_governor.h (flicker candidate)
+@@ -92,6 +92,10 @@
+   double frac_exit_fps = 60.0;
+   double frac_exit_hold_s = 2.0;
+   double frac_fixed2_min_fps = 59.5;
++  // [flicker-fix 2026-12-21] ceil 模式的判据用 src EMA 的慢平滑（τ 秒；0=不滑 = 旧行为）。
++  //   原因（live 00:49 实测）：源 EMA 每帧 EMA（0.8/0.2）在阈值附近抖动 → frac_exit 的 2s hold
++  //   永远攒不满（src EMA 47→50.8→52.7 仍 frac_on=1，未退出分数节拍）。慢平滑后 2×slow 才稳。
++  double frac_src_tau_s = 0.0;
+   // pair 级（只在本对 frames>=3 时评估；60fps frames=2 永不触发）
+   double bo_pair_presblk_ms = 40.0;
+   double bo_pair_wall_ms = 70.0;
+@@ -129,6 +133,32 @@
+   double srcpause_stall_ms = 200.0;
+ };
+ 
++// [flicker-fix 2026-12-21] XMX_LOWFPS_3X_CEIL（默认 90）：「2×源EMA 预测输出 < ceil 才用分数节拍(×3)；
++//   ≥ ceil → 固定 2x（不高帧硬补 ×3）」。判据 = 2×src_EMA（预测输出），不是切换后的实际 out → 不因 out 抖动振荡。
++//   例 ceil=90 → enter<45.0 fps / exit>=45.5 fps（+0.5fps 滞回，再叠 frac_enter_hold_s=0.8 / frac_exit_hold_s=2.0）。
++//   ceil<=1 → 不生效（保留 frac_enter/exit 原值 = 旧行为）。
++inline void LowfpsApply3xCeil(LowfpsPolicyConfig& cfg, double ceil_fps) {
++  if (ceil_fps > 1.0) {
++    const double mid = ceil_fps * 0.5;
++    if (mid < cfg.frac_enter_fps) cfg.frac_enter_fps = mid;
++    if (mid + 0.5 < cfg.frac_exit_fps) cfg.frac_exit_fps = mid + 0.5;
++    cfg.frac_src_tau_s = 0.5;  // 判据用慢平滑 src EMA（τ=0.5s；用户要更快响应）
++    cfg.frac_enter_hold_s = 0.5;  // 快响应 (原 0.8)
++    cfg.frac_exit_hold_s = 1.0;   // 快响应 (原 2.0)
++  }
++}
++
++// [flicker-fix 2026-12-21] present-stall watchdog 静默判定。
++//   v11.9 live 根因（00:49/00:53）：高负载 depth1 → 1s 窗渲染 20fps<20 → soft reset 500ms → srcgap 300–440ms
++//   → srcpause_recover(grace 6000ms) 每 4–5s 一次续期 → 窗级 ObserveWindow 永远被 grace 跳过 → 从没 level2
++//   → 从没「depth 1→3 再试」（70s 卡在 render 20fps）。原来 watchdog 只看 stall_srcgap_until（2.5s），
++//   2.5s 一过就再触发 → 自己暂停 → 又 srcgap → 死循环。现在 grace 内 watchdog 也静默（等宽限到期后
++//   窗级 out<期望 正常触发 level2 → depth3）。
++inline bool LowfpsStallWatchdogSuppressed(double now, double stall_srcgap_until,
++                                          double srcpause_grace_until) {
++  return now < stall_srcgap_until || now < srcpause_grace_until;
++}
++
+ struct LowfpsWindow {
+   uint32_t pairs = 0;        // 本窗渲染对数
+   uint32_t frames = 0;       // 本窗输出帧数
+@@ -167,6 +197,7 @@
+   double guard_below_since = 0.0, guard_above_since = 0.0;
+   bool frac_on = false;  // 分数节拍模式（Bresenham）；false=固定整数倍（60fps→2 等）
+   double frac_low_since = 0.0, frac_high_since = 0.0;
++  double frac_src_slow = 0.0, frac_src_slow_t = 0.0;  // ceil 判据用的 src EMA 慢平滑（τ=cfg.frac_src_tau_s）
+   int backoff_probe_fails = 0;   // 连续「level2→level1 2x 探测窗又严重掉队」次数（指数保持用）
+   bool backoff_probe = false;    // 当前 level1 是否为 level2 到期后的 2x 探测
+   uint32_t srcpause_count = 0;   // [srcpause-fix] 累计「源暂停」恢复次数
+@@ -184,6 +215,8 @@
+     backoff_probe = false;
+     frac_on = false;
+     frac_low_since = frac_high_since = 0.0;
++    frac_src_slow = 0.0;
++    frac_src_slow_t = 0.0;
+   }
+ 
+   // [re9-degrade] present-stall 软复位专用：清 cadence/guard/frac 等瞬态，但**保留 GPU 饱和退避**。
+@@ -400,7 +433,18 @@
+       return d;
+     }
+     const uint32_t cap = CapForSource(src_fps);
+-    UpdateFracMode(now, src_fps);
++    if (cfg.frac_src_tau_s > 0.0 && src_fps > 1.0) {
++      if (frac_src_slow <= 0.0) {
++        frac_src_slow = src_fps;
++        frac_src_slow_t = now;
++      } else {
++        const double dts = std::clamp(now - frac_src_slow_t, 0.0, 0.25);
++        const double a = 1.0 - std::exp(-dts / cfg.frac_src_tau_s);
++        frac_src_slow += a * (src_fps - frac_src_slow);
++        frac_src_slow_t = now;
++      }
++    }
++    UpdateFracMode(now, (cfg.frac_src_tau_s > 0.0 && frac_src_slow > 1.0) ? frac_src_slow : src_fps);
+     uint32_t n;
+     if (frac_on) {
+       // 真源持续低：Bresenham 分数节拍（2/3、3/4、4…）填满显示槽（留 2% 余量）。

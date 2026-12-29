@@ -1,0 +1,113 @@
+--- a/src/capture.h
++++ b/src/capture.h
+@@ -54,6 +54,8 @@
+   uint64_t drain_capped() const { return wgc_.drain_capped(); }
+   // [resize] WGC 抓到的帧尺寸与 capture.width()/height() 不一致 → main 触发重建
+   bool size_changed() const { return wgc_mode_ && wgc_.size_changed(); }
++  // [toggle-fix] WGC 帧池当前被持有的帧数（0..10；耗尽=拿不到帧）
++  int held_count() const { return wgc_mode_ ? wgc_.held_count() : 0; }
+   // DXGI 上报的「自上次采集以来累积了多少源帧」
+   uint32_t last_accumulated_frames() const { return last_accumulated_; }
+   // 诊断计数：采集尝试次数 / 拿到新画面的次数 / 等拷贝落地的总毫秒数
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1674,6 +1674,25 @@
+     }
+   }
+   size_t testRebuildIdx = 0;
++  // ---- [toggle-fix] XMX_TOGGLE_TEST_AT=<秒,秒,...>：到点把 g_toggle_fg 置 true ----
++  // 与 WM_HOTKEY（OverlayProc → g_toggle_fg=true）同一条路径；用于自动化复现/回归
++  // （本机 PostMessage 被 UIPI 拒 err 5，SendInput 也不触发 RegisterHotKey；env 未设时无任何作用）。
++  std::vector<double> testToggleAts;
++  if (const char* e = std::getenv("XMX_TOGGLE_TEST_AT")) {
++    for (const char* p = e; *p;) {
++      char* end = nullptr;
++      const double v = std::strtod(p, &end);
++      if (end == p) {
++        ++p;
++        continue;
++      }
++      if (v > 0.0) testToggleAts.push_back(v);
++      p = end;
++      while (*p == ',' || *p == ' ' || *p == ';') ++p;
++    }
++    std::sort(testToggleAts.begin(), testToggleAts.end());
++  }
++  size_t testToggleIdx = 0;
+   auto rebuild_for_resize = [&](const char* why) -> bool {
+     const double tRebuildStart = NowSeconds();
+     lastResizeT = tRebuildStart;
+@@ -1910,6 +1929,14 @@
+     }
+     if (!running) break;
+     sumPeek += NowSeconds() - tIter0;
++    // [toggle-fix] 测试用定时 toggle（与 WM_HOTKEY → g_toggle_fg=true 完全同一条路径）
++    if (testToggleIdx < testToggleAts.size() &&
++        NowSeconds() - tRunStart >= testToggleAts[testToggleIdx]) {
++      ++testToggleIdx;
++      Logf("[toggle-test] 到点 #%zu (%.2fs) → g_toggle_fg=true", testToggleIdx,
++           NowSeconds() - tRunStart);
++      g_toggle_fg = true;
++    }
+ 
+     if (opt.auto_toggle) {
+       static double lastAuto = 0;
+@@ -1932,7 +1959,24 @@
+       ema_dt = 1.0 / double(display_hz);
+       fps_t0 = NowSeconds();
+       fps_count = 0;
+-      for (auto& p : pending) p = false;
++      // [toggle-fix / task-54] 关闭/开启前：把「已 Grab、还没渲染」的槽的 WGC 池纹理归还帧池。
++      //   旧代码只 `pending[]=false` → frame_tex[] 里的那张帧再没人 ReleaseTexture → 每次 toggle
++      //   泄漏 1 张。WGC 帧池 10 张：稳态 3 张（rel 2 + pending 1）+ 7 次关闭 = 10 → 耗尽后
++      //   GrabTexture 永远 false → 主循环 Sleep(1) 空转、2s 日志永不触发（只在成功渲染里打）、
++      //   CPU 静止、overlay 停在旧帧（7:50 事故：该 session 之前已有 6 次关闭，84160-84165 再 3 次
++      //   关闭 → 第 7 次关闭刚好耗尽；kill+重启 = 新 WGC 会话 → 立刻恢复）。
++      int pending_freed = 0;
++      for (uint32_t s = 0; s < Capture::kSlots; ++s) {
++        if (!pending[s]) continue;
++        if (capture.zero_copy()) capture.ReleaseTexture(static_cast<int>(frame_tex[s]));
++        ++pending_freed;
++        pending[s] = false;
++        frame_tex[s] = 0;
++        frame_src_ts[s] = 0;
++      }
++      if (pending_freed > 0)
++        Logf("[toggle] 归还待渲染 WGC 帧 %d 张（held=%d/%d）", pending_freed, capture.held_count(),
++             capture.texture_count());
+       lowfps_guard_on = false;
+       gov.Reset();
+       lowfps_win_span_n = 0;
+@@ -2629,6 +2673,16 @@
+         if (!renderer.Init(cfg)) break;
+         prev_hold_tex = -1;  // [opt-gpuwork] 新渲染器无 prev 绑定 → 回旧拷贝路径
+       } else {
++        // [toggle-fix] 诊断：WGC 帧池被占满（10 张全 held）→ 永远 Grab 不到新帧。正常不应出现；出现即泄漏。
++        if (capture.zero_copy() && capture.held_count() >= capture.texture_count()) {
++          static double lastPoolWarn = 0.0;
++          const double tw = NowSeconds();
++          if (tw - lastPoolWarn > 2.0) {
++            lastPoolWarn = tw;
++            Logf("[grab] WGC 帧池耗尽 held=%d/%d → 没有可归还的帧（泄漏！）", capture.held_count(),
++                 capture.texture_count());
++          }
++        }
+         const double tSl0 = NowSeconds();
+         Sleep(1);
+         sumSleep1 += NowSeconds() - tSl0;
+--- a/src/wgc_capture.h
++++ b/src/wgc_capture.h
+@@ -52,6 +52,13 @@
+   uint64_t drain_polls() const { return drain_polls_; }              // 额外 TryGetNextFrame 次数
+   uint32_t drain_max_dropped() const { return drain_max_dropped_; }  // 单次 Grab 最多丢几帧
+   uint64_t drain_capped() const { return drain_capped_; }            // 达到单次上限的次数
++  // [toggle-fix] 当前仍被我们持有的 WGC 帧数（帧池 10 张；耗尽 → 永远 Grab 不到帧）
++  int held_count() const {
++    int c = 0;
++    for (int i = 0; i < kMaxTex; ++i)
++      if (frame_[i]) ++c;
++    return c;
++  }
+ 
+  private:
+   // 读帧的 SystemRelativeTime(100ns) 并更新源帧间隔 EMA；返回该时间戳（无则 0）

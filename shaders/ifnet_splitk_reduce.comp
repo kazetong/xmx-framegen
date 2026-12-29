@@ -1,0 +1,43 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// IFRNet split-K 归约：把 S 份 f32 部分和相加 → +bias → (+residual) → PReLU → 写 f16 输出。
+//
+// 与 ifnet_conv.comp 的 split-K 路径配套：
+//   partial 布局 = [split][pixel][Cout] 连续 f32，pixel = y*W+x（线性），
+//   ifnet_conv 里每个 split 只算 K 的 1/S 段并写 pbuf[split*npix*Cout + px*Cout + c]。
+// 这里等价于把 ifnet_conv.comp 的写回段（+bias → +res → PReLU → f16）搬出来做。
+//
+// push constant 复用 IfrConvPC 的 112B 槽位（前 32B 自定义语义）：
+//   a0 = (npix, Cout, S, bias_off)
+//   a1 = (p_off, dst_off, res_off, res_per)
+
+layout(local_size_x = 256, local_size_y = 1) in;
+
+layout(binding = 5, std430) restrict readonly buffer Weights { float16_t wbuf[]; };
+layout(binding = 6, std430) restrict buffer Tensors { float16_t tbuf[]; };
+layout(binding = 10, std430) restrict readonly buffer Partials { float pbuf[]; };
+
+layout(push_constant) uniform PC {
+  ivec4 a0;  // npix, Cout, S, bias_off
+  ivec4 a1;  // p_off, dst_off, res_off, res_per
+} pc;
+
+void main() {
+  const int total = pc.a0.x * pc.a0.y;  // npix * Cout
+  const int Cout = pc.a0.y;
+  const int S = pc.a0.z;
+  // 每线程最多 4 个元素：步长 = 本次 dispatch 的线程总数
+  // （host 端 rwg = ceil(total / (256*4))，所以覆盖 [0,total)）
+  const int step = int(gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+  for (int i = int(gl_GlobalInvocationID.x); i < total; i += step) {
+    float sum = 0.0;
+    for (int s = 0; s < S; ++s) sum += pbuf[s * total + i];
+    const int n = i % Cout;
+    const int px = i / Cout;
+    float x = sum + float(wbuf[pc.a0.w + n]);
+    if (pc.a1.z >= 0) x += float(tbuf[pc.a1.z + px * pc.a1.w + n]);
+    const float p = float(wbuf[pc.a1.x + n]);
+    x = (x < 0.0) ? p * x : x;
+    tbuf[pc.a1.y + i] = float16_t(x);
+  }
+}

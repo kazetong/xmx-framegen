@@ -1,0 +1,758 @@
+--- xmx-framegen/src/ifnet_npu.h
++++ xmx-framegen-q224/src/ifnet_npu.h
+@@ -5,18 +5,24 @@
+ // 这样 DLL/模型缺失或 NPU 不可用时 Init() 返回 false、打日志，上层可以优雅回退 GPU ifnet
+ // （静态导入会在进程启动阶段就 0xc0000135 崩掉，无法回退）。
+ //
+-// 输入: img0 / img1，各 [3, 64, 112] f32 NCHW，raw RGB ∈ [0,1]
++// 流网格是运行期参数（Init 的 width/height；由 vk_renderer 的 XMX_NPU_TIER 选档：
++// 112x64 / 176x96 / 224x128，默认 224x128）。GPU ifnet 回退的 112×64 网格
++// （vk_renderer.cpp 的 kIfrNW/kIfrNH）与这里无关 —— 两套网格解耦。
++//
++// 输入: img0 / img1，各 [3, NH, NW] f32 NCHW，raw RGB ∈ [0,1]
+ //       （与 GPU ifnet_prep 相同的双线性下采样：uv = (idx + 0.5)/NW,NH；不减 mean）
+-// 输出: out4，按模型 4 个输出顺序连续存放（float32，每平面 64×112 行主序）:
+-//       flow0 [2][64][112] | flow1 [2][64][112] | mask [1][64][112]（模型内已 sigmoid）| res [3][64][112]
+-//       flow 单位 = 112×64 网格像素；写入 F 图前需乘 (src_w/112, src_h/64)。
++// 输出: out4，按模型 4 个输出顺序连续存放（float32，每平面 NH×NW 行主序）:
++//       flow0 [2][NH][NW] | flow1 [2][NH][NW] | mask [1][NH][NW]（模型内已 sigmoid）| res [3][NH][NW]
++//       flow 单位 = NW×NH 网格像素；写入 F 图前需乘 (src_w/NW, src_h/NH)。
+ #include <cstdint>
+ 
+-constexpr int kIfnetNpuW = 112;
+-constexpr int kIfnetNpuH = 64;
+-constexpr int kIfnetNpuPlane = kIfnetNpuW * kIfnetNpuH;   // 7168
+-constexpr int kIfnetNpuInFloats = 3 * kIfnetNpuPlane;     // 21504（每张图）
+-constexpr int kIfnetNpuOutFloats = 8 * kIfnetNpuPlane;    // 57344（flow0 2 + flow1 2 + mask 1 + res 3）
++// legacy 112×64 常量：只给离线工具 tools/npu_selftest.cpp 用；运行时代码一律走
++// IfnetNpu 的运行期网格 / vk_renderer 的 flow_nw_/flow_nh_，不要再引用这些常量。
++constexpr int kIfnetNpuLegacyW = 112;
++constexpr int kIfnetNpuLegacyH = 64;
++constexpr int kIfnetNpuLegacyPlane = kIfnetNpuLegacyW * kIfnetNpuLegacyH;  // 7168
++constexpr int kIfnetNpuLegacyInFloats = 3 * kIfnetNpuLegacyPlane;           // 21504（每张图）
++constexpr int kIfnetNpuLegacyOutFloats = 8 * kIfnetNpuLegacyPlane;          // 57344
+ 
+ class IfnetNpu {
+  public:
+@@ -26,13 +32,14 @@
+   IfnetNpu& operator=(const IfnetNpu&) = delete;
+ 
+   // model_xml: IR .xml 路径；openvino_dir: 包含 openvino_c.dll 的目录。
++  // width/height: NPU 流网格（输入 [3,H,W] / 输出 8 平面 H×W；in/out 必须同网格）。
+   // 成功返回 true（内部完成 read_model → compile_model("NPU") → 创建 infer request → 预热推理）；
+   // 失败打 [ifnet-npu] 日志并返回 false（保证可再次 Init / 析构安全）。
+-  bool Init(const wchar_t* model_xml, const wchar_t* openvino_dir);
++  bool Init(const wchar_t* model_xml, const wchar_t* openvino_dir, int width, int height);
+   void Shutdown();
+ 
+   // 同步推理（仅 bench/离线用；运行时走 InferBegin/InferEnd 异步流水线）：
+-  // img0/img1 为 [3,64,112] NCHW f32，out4 为 57344 个 float。
++  // img0/img1 为 [3,NH,NW] NCHW f32，out4 为 8*NH*NW 个 float。
+   bool Infer(const float* img0, const float* img1, float* out4);
+ 
+   // 异步推理（OPT_NPU_ASYNC）：Begin = 输入 memcpy + ov_infer_request_start_async；
+@@ -49,10 +56,17 @@
+   double last_wait_ms() const { return last_wait_ms_; }    // InferEnd 里 ov_infer_request_wait 阻塞
+   double last_outcopy_ms() const { return last_outcopy_ms_; }  // InferEnd 里 staging→out4 memcpy
+   const char* last_error() const { return last_error_; }
++  int width() const { return w_; }       // 当前 NPU 流网格（Init 成功后有效）
++  int height() const { return h_; }
++  int plane() const { return w_ * h_; }
++  int in_floats() const { return 3 * plane(); }   // 每张图
++  int out_floats() const { return 8 * plane(); }  // flow0 2 + flow1 2 + mask 1 + res 3
+ 
+  private:
+   struct Impl;
+   Impl* impl_ = nullptr;
++  int w_ = 0;
++  int h_ = 0;
+   double last_infer_ms_ = 0.0;
+   double last_total_ms_ = 0.0;
+   double last_copy_ms_ = 0.0;
+--- xmx-framegen/src/ifnet_npu.cpp
++++ xmx-framegen-q224/src/ifnet_npu.cpp
+@@ -78,16 +78,20 @@
+   return true;
+ }
+ 
+-constexpr size_t kOutBytes[4] = {
+-    static_cast<size_t>(2) * kIfnetNpuPlane * sizeof(float),  // flow0
+-    static_cast<size_t>(2) * kIfnetNpuPlane * sizeof(float),  // flow1
+-    static_cast<size_t>(1) * kIfnetNpuPlane * sizeof(float),  // mask（已 sigmoid）
+-    static_cast<size_t>(3) * kIfnetNpuPlane * sizeof(float),  // res
+-};
+-
+ }  // namespace
+ 
+ struct IfnetNpu::Impl {
++  // 本次 Init 的 NPU 流网格（运行期）：in = 2×[3,H,W]，out4 = 8 平面 H×W。
++  int w = 0;
++  int h = 0;
++  int plane() const { return w * h; }
++  int in_floats() const { return 3 * plane(); }
++  int out_floats() const { return 8 * plane(); }
++  size_t out_bytes(int k) const {
++    static const int kOutC[4] = {2, 2, 1, 3};
++    return static_cast<size_t>(kOutC[k]) * static_cast<size_t>(plane()) * sizeof(float);
++  }
++
+   // ---- 动态加载 ----
+   HMODULE lib = nullptr;
+   bool dll_dir_changed = false;
+@@ -146,7 +150,7 @@
+   bool async_inflight = false;
+   std::chrono::steady_clock::time_point async_t0{};
+ 
+-  // 输入常驻缓冲：2 × [3,64,112] f32 NCHW。tensor 直接引用这块内存（零拷贝给 OV）。
++  // 输入常驻缓冲：2 × [3,H,W] f32 NCHW。tensor 直接引用这块内存（零拷贝给 OV）。
+   std::vector<float> in_buf;
+ 
+   double compile_ms = 0.0;
+@@ -245,7 +249,7 @@
+     warmup_ms = 0.0;
+   }
+ 
+-  // 一次同步推理 + 读 4 个输出张量到 out4（4 段紧邻，共 57344 float）。
++  // 一次同步推理 + 读 4 个输出张量到 out4（4 段紧邻，共 8*H*W float）。
+   bool RunInfer(float* out4, double* infer_ms, double* out_ms, char* err, size_t errcap) {
+     auto t0 = Clock::now();
+     ov_status_e st = infer(req);
+@@ -272,8 +276,8 @@
+         tensor_free(o);
+         return false;
+       }
+-      if (bs != kOutBytes[i]) {
+-        snprintf(err, errcap, "output[%zu] 字节数 %zu，期望 %zu", i, bs, kOutBytes[i]);
++      if (bs != out_bytes((int)i)) {
++        snprintf(err, errcap, "output[%zu] 字节数 %zu，期望 %zu", i, bs, out_bytes((int)i));
+         tensor_free(o);
+         return false;
+       }
+@@ -306,12 +310,12 @@
+       return &b;
+     }
+     if (out_binds.capacity() < 16) out_binds.reserve(16);
+-    static const int kOff[4] = {0, 2, 4, 5};  // 平面偏移（× 7168 float）: flow0, flow1, mask, res
++    static const int kOff[4] = {0, 2, 4, 5};  // 平面偏移（× plane float）: flow0, flow1, mask, res
+     OutBind b;
+     b.ptr = out4;
+     for (int k = 0; k < 4; ++k) {
+       ov_status_e st =
+-          tensor_from_host(F32, out_shape[k], out4 + size_t(kOff[k]) * kIfnetNpuPlane, &b.t[k]);
++          tensor_from_host(F32, out_shape[k], out4 + size_t(kOff[k]) * size_t(plane()), &b.t[k]);
+       if (st != OK) {
+         snprintf(err, errcap, "输出 tensor[%d] 创建失败: %d (%s)", k, (int)st, err_str(st));
+         for (int j = 0; j < k; ++j) {
+@@ -349,10 +353,12 @@
+     delete impl_;
+     impl_ = nullptr;
+   }
++  w_ = 0;
++  h_ = 0;
+   last_infer_ms_ = 0.0;
+ }
+ 
+-bool IfnetNpu::Init(const wchar_t* model_xml, const wchar_t* openvino_dir) {
++bool IfnetNpu::Init(const wchar_t* model_xml, const wchar_t* openvino_dir, int width, int height) {
+   Shutdown();
+   last_error_[0] = 0;
+   auto fail = [this](const char* fmt, auto... args) -> bool {
+@@ -370,6 +376,7 @@
+ 
+   if (!model_xml || !*model_xml) return fail("模型路径为空");
+   if (!openvino_dir || !*openvino_dir) return fail("openvino 目录为空");
++  if (width <= 0 || height <= 0) return fail("NPU 流网格非法: %dx%d", width, height);
+   std::wstring model_abs;
+   {
+     wchar_t buf[4096]{};
+@@ -389,6 +396,10 @@
+ 
+   impl_ = new Impl();
+   Impl& I = *impl_;
++  I.w = width;
++  I.h = height;
++  w_ = width;
++  h_ = height;
+ 
+   // 让 OpenVINO 自己动态加载的 NPU plugin / compiler 也能在 openvino\ 里找到依赖 DLL
+   // （相当于临时把 openvino 目录加进 DLL 搜索路径）；Shutdown 时恢复。
+@@ -483,24 +494,24 @@
+   if (st != OK) return fail("create_infer_request -> %d (%s)", (int)st, I.err_str(st));
+ 
+   // ---- 输入 tensor（引用常驻 host 缓冲，零拷贝交给 OV）----
+-  const int64_t dims[4] = {1, 3, kIfnetNpuH, kIfnetNpuW};
++  const int64_t dims[4] = {1, 3, I.h, I.w};
+   st = I.shape_create(4, dims, &I.in_shape);
+   if (st != OK) return fail("ov_shape_create -> %d (%s)", (int)st, I.err_str(st));
+   I.shape_valid = true;
+-  I.in_buf.assign(size_t(2) * kIfnetNpuInFloats, 0.5f);
++  I.in_buf.assign(size_t(2) * size_t(I.in_floats()), 0.5f);
+   for (int k = 0; k < 2; ++k) {
+-    st = I.tensor_from_host(F32, I.in_shape, I.in_buf.data() + size_t(k) * kIfnetNpuInFloats,
++    st = I.tensor_from_host(F32, I.in_shape, I.in_buf.data() + size_t(k) * size_t(I.in_floats()),
+                             &I.in_tensor[k]);
+     if (st != OK) return fail("ov_tensor_create_from_host_ptr(%d) -> %d (%s)", k, (int)st, I.err_str(st));
+     st = I.set_input_tensor(I.req, size_t(k), I.in_tensor[k]);
+     if (st != OK) return fail("set_input_tensor_by_index(%d) -> %d (%s)", k, (int)st, I.err_str(st));
+   }
+ 
+-  // ---- 输出形状：flow0[1,2,64,112] flow1[1,2,64,112] mask[1,1,64,112] res[1,3,64,112] ----
++  // ---- 输出形状：flow0[1,2,H,W] flow1[1,2,H,W] mask[1,1,H,W] res[1,3,H,W] ----
+   {
+     static const int64_t kOutC[4] = {2, 2, 1, 3};
+     for (int k = 0; k < 4; ++k) {
+-      const int64_t od[4] = {1, kOutC[k], kIfnetNpuH, kIfnetNpuW};
++      const int64_t od[4] = {1, kOutC[k], I.h, I.w};
+       st = I.shape_create(4, od, &I.out_shape[k]);
+       if (st != OK) return fail("ov_shape_create(out %d) -> %d (%s)", k, (int)st, I.err_str(st));
+       I.out_shape_valid[k] = true;
+@@ -511,11 +522,11 @@
+   // （旧路径每次槽轮转都 set_output_tensor_by_index ×4 ≈1.5ms；这里只在 Init set 一次，
+   //   每次 infer 后 staging→out4 一次 memcpy ≈0.02ms。）
+   {
+-    I.out_stage.assign(size_t(kIfnetNpuOutFloats), 0.0f);
++    I.out_stage.assign(size_t(I.out_floats()), 0.0f);
+     static const int kOff[4] = {0, 2, 4, 5};
+     for (int k = 0; k < 4; ++k) {
+       st = I.tensor_from_host(F32, I.out_shape[k],
+-                              I.out_stage.data() + size_t(kOff[k]) * kIfnetNpuPlane,
++                              I.out_stage.data() + size_t(kOff[k]) * size_t(I.plane()),
+                               &I.out_stage_t[k]);
+       if (st != OK) return fail("输出 staging tensor[%d] 创建失败: %d (%s)", k, (int)st, I.err_str(st));
+       st = I.set_output_tensor(I.req, size_t(k), I.out_stage_t[k]);
+@@ -527,7 +538,7 @@
+ 
+   // ---- 预热（首次推理 ~6-7ms 含权重加载；之后 2-3ms）并校验 4 个输出字节数 ----
+   {
+-    std::vector<float> out4(size_t(kIfnetNpuOutFloats), 0.0f);
++    std::vector<float> out4(size_t(I.out_floats()), 0.0f);
+     char err[160] = {};
+     const auto t0 = Clock::now();
+     if (!I.RunInfer(out4.data(), nullptr, nullptr, err, sizeof(err))) {
+@@ -541,8 +552,8 @@
+     Logf("[ifnet-npu] 预热完成: 首推 %.2f ms（含权重加载）", I.warmup_ms);
+   }
+ 
+-  Logf("[ifnet-npu] NPU 就绪: out4 = flow0[2]+flow1[2]+mask[1]+res[3] @ %dx%d f32（%d B/次）",
+-       kIfnetNpuW, kIfnetNpuH, int(kIfnetNpuOutFloats * sizeof(float)));
++  Logf("[ifnet-npu] NPU 就绪: out4 = flow0[2]+flow1[2]+mask[1]+res[3] @ %dx%d f32（%zu B/次）",
++       I.w, I.h, size_t(I.out_floats()) * sizeof(float));
+   return true;
+ }
+ 
+@@ -561,8 +572,9 @@
+       return false;
+     }
+   }
+-  std::memcpy(I.in_buf.data(), img0, sizeof(float) * size_t(kIfnetNpuInFloats));
+-  std::memcpy(I.in_buf.data() + kIfnetNpuInFloats, img1, sizeof(float) * size_t(kIfnetNpuInFloats));
++  std::memcpy(I.in_buf.data(), img0, sizeof(float) * size_t(I.in_floats()));
++  std::memcpy(I.in_buf.data() + size_t(I.in_floats()), img1,
++              sizeof(float) * size_t(I.in_floats()));
+   const auto t0 = Clock::now();
+   last_copy_ms_ = std::chrono::duration<double, std::milli>(t0 - t_call0).count();
+   const ov_status_e st = I.infer(I.req);
+@@ -601,8 +613,9 @@
+     I.stage_bound = true;
+     I.cur_out = nullptr;  // 旧 Infer 的 BindOut 缓存指针失效：下一次 legacy Infer 必须重绑
+   }
+-  std::memcpy(I.in_buf.data(), img0, sizeof(float) * size_t(kIfnetNpuInFloats));
+-  std::memcpy(I.in_buf.data() + kIfnetNpuInFloats, img1, sizeof(float) * size_t(kIfnetNpuInFloats));
++  std::memcpy(I.in_buf.data(), img0, sizeof(float) * size_t(I.in_floats()));
++  std::memcpy(I.in_buf.data() + size_t(I.in_floats()), img1,
++              sizeof(float) * size_t(I.in_floats()));
+   const auto t_copy_end = Clock::now();
+   last_copy_ms_ = std::chrono::duration<double, std::milli>(t_copy_end - t_call0).count();
+   I.async_t0 = Clock::now();
+@@ -642,7 +655,7 @@
+     return false;
+   }
+   const auto t1 = Clock::now();
+-  std::memcpy(out4, I.out_stage.data(), sizeof(float) * size_t(kIfnetNpuOutFloats));
++  std::memcpy(out4, I.out_stage.data(), sizeof(float) * size_t(I.out_floats()));
+   last_outcopy_ms_ = MsSince(t1);
+   last_total_ms_ = last_infer_ms_ + last_copy_ms_ + last_outcopy_ms_;
+   return true;
+--- xmx-framegen/src/vk_renderer.h
++++ xmx-framegen-q224/src/vk_renderer.h
+@@ -88,6 +88,9 @@
+   bool xmx_active() const { return xmx_active_; }
+   bool ifnet_active() const { return ifnet_active_; }
+   bool ifnet_npu() const { return ifnet_npu_; }  // true=IFRNet 走 NPU；false=GPU/XMX
++  // 本次 Init 的流图/掩码图网格（NPU 档位网格；GPU ifnet 回退为 112×64）
++  uint32_t flow_nw() const { return flow_nw_; }
++  uint32_t flow_nh() const { return flow_nh_; }
+   // [lat] 口径修正：本次 Finish 的那一对在 Start 时快照的源帧时间戳（0=本次无 Finish）
+   INT64 last_npu_finished_src_ts() const { return npu_last_finished_src_ts_; }
+   // [pace] 每次 vkQueuePresentKHR 的提交时刻/阻塞时长统计（每 2s 由 main 取走并清零）
+@@ -145,7 +148,7 @@
+   bool RetireComputeFence(uint32_t slot);
+   // IFRNet 全网络推理录制（prep → enc×2 → 4×decoder → out），约 46 个 dispatch
+   void RecordIfnet(VkCommandBuffer cmd, VkDescriptorSet ds, uint32_t slot, float t);
+-  // NPU 桥：npuin（uPrev/uCur 双线性 112×64 → in-buf f32 NCHW）
++  // NPU 桥：npuin（uPrev/uCur 双线性 NH×NW → in-buf f32 NCHW；NW×NH = flow_nw_×flow_nh_ 档位）
+   //        npuout（out4 f32 → ifnet_flow_image_/ifnet_mask_image_ RGBA16F）
+   void RecordIfnetNpuIn(VkCommandBuffer cmd, VkDescriptorSet ds, uint32_t slot);
+   void RecordIfnetNpuOut(VkCommandBuffer cmd, VkDescriptorSet ds);
+@@ -283,8 +286,9 @@
+   void* ifnet_weights_mapped_ = nullptr;          // 常驻映射（权重一次性灌入）
+ 
+   // NPU 桥接 buffer（每槽一份，host-visible + coherent，常驻映射）：
+-  //   in  = 2 × [3,64,112] f32 NCHW（npuin 写 / CPU 读 → OpenVINO 输入）
++  //   in  = 2 × [3,NH,NW] f32 NCHW（npuin 写 / CPU 读 → OpenVINO 输入）
+   //   out = flow0[2] flow1[2] mask[1] res[3] f32 NCHW（CPU 写 → npuout 读）
++  //   NW×NH = flow_nw_×flow_nh_（NPU 档位网格；GPU ifnet 是独立的 112×64）
+   std::array<VkBuffer, kSlots> ifnet_npu_in_buf_{};
+   std::array<VkDeviceMemory, kSlots> ifnet_npu_in_mem_{};
+   std::array<VkBuffer, kSlots> ifnet_npu_out_buf_{};
+@@ -313,6 +317,10 @@
+   bool ifnet_active_ = false;
+   bool ifnet_npu_ = false;    // 本次 Init 的 IFRNet 走 NPU 桥
+   bool ifnet_gpu_ = false;    // GPU/XMX ifnet 资源（权重/张量池/管线）可用（NPU 失败时的回退）
++  uint32_t npu_flow_w_ = 112;  // 选中的 NPU 档位网格（XMX_NPU_TIER；默认 224x128）
++  uint32_t npu_flow_h_ = 64;
++  uint32_t flow_nw_ = 112;     // 本次 Init 实际流图/掩码图网格：NPU 档位 or GPU ifnet 的 112×64
++  uint32_t flow_nh_ = 64;
+   bool ready_ = false;
+   int present_mode_ = 0;
+   int capture_count_ = kSlots;
+--- xmx-framegen/src/vk_renderer.cpp
++++ xmx-framegen-q224/src/vk_renderer.cpp
+@@ -1,6 +1,7 @@
+ #include "vk_renderer.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -16,8 +17,28 @@
+ 
+ // ---------------- IFRNet（XMX 全网络推理）布局 ----------------
+ // 网络输入网格 112x64（16:9，接近源画面比例），权重来自 weights/ifrnet_f16.bin
++// 注意：这里只属于 **GPU ifnet 回退**；NPU 流网格是独立的运行期档位（见 kNpuFlowTiers）。
+ constexpr uint32_t kIfrNW = 112;
+ constexpr uint32_t kIfrNH = 64;
++
++// ---------------- NPU 流网格档位（XMX_NPU_TIER）----------------
++// 2026-12-19：QRES 评估胜出档 224×128 设为默认；112×64 = 旧行为。168×96 不可用
++// （输入 168×96 → 输出 176×96，两套网格）。GPU ifnet 回退固定 112×64，不受这里影响。
++struct NpuFlowTier {
++  const char* name;
++  uint32_t w, h;
++  const wchar_t* rel_model;  // 相对 exe 目录
++};
++constexpr NpuFlowTier kNpuFlowTiers[] = {
++    {"112x64", 112, 64, L"weights\\npu\\ifrnet_out4_112x64.xml"},
++    {"176x96", 176, 96, L"weights\\npu\\ifrnet_out4_176x96.xml"},
++    {"224x128", 224, 128, L"weights\\npu\\ifrnet_out4_224x128.xml"},
++};
++constexpr const char* kDefaultNpuFlowTier = "224x128";
++// in/out 同网格；npuin/npuout 以 32 线程/workgroup 平铺，plane 必须是 32 的倍数。
++static_assert(kNpuFlowTiers[0].w * kNpuFlowTiers[0].h % 32 == 0, "NPU tier plane % 32");
++static_assert(kNpuFlowTiers[1].w * kNpuFlowTiers[1].h % 32 == 0, "NPU tier plane % 32");
++static_assert(kNpuFlowTiers[2].w * kNpuFlowTiers[2].h % 32 == 0, "NPU tier plane % 32");
+ 
+ // 每槽张量池布局（f16 元素偏移）。张量布局 = (y*W + x)*per + ch，行主序。
+ struct IfrTensors {
+@@ -777,22 +798,119 @@
+   };
+ 
+   // ---- Intel NPU（OpenVINO C API）：npu=1 且 ifnet=1 时优先；失败则回退 GPU ifnet / 块匹配 ----
++  // 流图/掩码图网格：NPU 成功时 = 档位网格（XMX_NPU_TIER）；GPU ifnet 回退仍 = 112×64。
++  flow_nw_ = kIfrNW;
++  flow_nh_ = kIfrNH;
+   bool npu_init_failed = false;
+   if (cfg.enable_ifnet && cfg.enable_npu) {
+     wchar_t dir[MAX_PATH]{};
+     GetModuleFileNameW(nullptr, dir, MAX_PATH);
+     wchar_t* slash = wcsrchr(dir, L'\\');
+     if (slash) *slash = 0;
++    wchar_t wov[MAX_PATH]{};
++    swprintf_s(wov, L"%s\\openvino", dir);
++
++    auto file_exists_w = [](const wchar_t* p) {
++      const DWORD a = GetFileAttributesW(p);
++      return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
++    };
++    auto tier_path = [&](const NpuFlowTier& t, wchar_t* dst, size_t cap) {
++      swprintf_s(dst, cap, L"%s\\%s", dir, t.rel_model);
++    };
++
++    // ---- 档位：XMX_NPU_TIER=112x64|176x96|224x128（默认 224x128）----
++    char want[32] = {};
++    if (const char* te = std::getenv("XMX_NPU_TIER"); te && *te) {
++      snprintf(want, sizeof(want), "%s", te);
++    } else {
++      snprintf(want, sizeof(want), "%s", kDefaultNpuFlowTier);
++    }
++    for (char* p = want; *p; ++p) *p = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
++    const NpuFlowTier* tier = nullptr;
++    for (const auto& t : kNpuFlowTiers) {
++      if (std::strcmp(t.name, want) == 0) tier = &t;
++    }
++    if (!tier) {
++      Logf("[ifnet-npu] 未知/不支持 XMX_NPU_TIER=\"%s\"（支持 112x64|176x96|224x128；"
++           "168x96 因 in 168x96→out 176x96 网格不一致不支持）→ 回退 112x64", want);
++      tier = &kNpuFlowTiers[0];
++    }
++
++    // 模型路径：XMX_NPU_MODEL（可选，绝对路径或相对 exe 目录）优先；否则按档位选。
++    // 注意：XMX_NPU_MODEL 只换文件路径，网格仍由 XMX_NPU_TIER 决定，两者必须匹配。
+     wchar_t wmodel[MAX_PATH]{};
+-    wchar_t wov[MAX_PATH]{};
+-    swprintf_s(wmodel, L"%s\\weights\\npu\\ifrnet_nowarp_out4.xml", dir);
+-    swprintf_s(wov, L"%s\\openvino", dir);
++    bool have_model = false;
++    if (const char* me = std::getenv("XMX_NPU_MODEL"); me && *me) {
++      wchar_t mp[MAX_PATH]{};
++      if (MultiByteToWideChar(CP_UTF8, 0, me, -1, mp, MAX_PATH) > 0) {
++        const bool abs = (mp[0] == L'\\' && mp[1] == L'\\') || (mp[0] && mp[1] == L':');
++        if (abs) wcscpy_s(wmodel, mp);
++        else swprintf_s(wmodel, L"%s\\%s", dir, mp);
++        have_model = file_exists_w(wmodel);
++        if (have_model) Logf("[ifnet-npu] XMX_NPU_MODEL 覆盖模型: %ls", wmodel);
++        else Logf("[ifnet-npu] XMX_NPU_MODEL 不存在: %ls → 按 tier 默认模型", wmodel);
++      }
++    }
++    if (!have_model) {
++      tier_path(*tier, wmodel, MAX_PATH);
++      have_model = file_exists_w(wmodel);
++    }
++    if (!have_model) {
++      Logf("[ifnet-npu] tier=%s 的模型缺失: %ls → 回退 112x64", tier->name, wmodel);
++      tier = &kNpuFlowTiers[0];
++      tier_path(*tier, wmodel, MAX_PATH);
++      have_model = file_exists_w(wmodel);
++      if (!have_model) {  // 兼容旧安装（只有 ifrnet_nowarp_out4.*）
++        swprintf_s(wmodel, L"%s\\weights\\npu\\ifrnet_nowarp_out4.xml", dir);
++        have_model = file_exists_w(wmodel);
++        if (have_model) Logf("[ifnet-npu] 112x64 改用旧模型: %ls", wmodel);
++      }
++      if (!have_model)
++        Logf("[ifnet-npu] 112x64 模型也缺失: %ls（NPU Init 将失败→GPU/块匹配回退）", wmodel);
++    }
++    npu_flow_w_ = tier->w;
++    npu_flow_h_ = tier->h;
++    Logf("[ifnet-npu] tier=%s → 网格 %ux%u，模型 %ls", tier->name, npu_flow_w_, npu_flow_h_, wmodel);
++
+     const double tn0 = NowSeconds();
+-    if (ifnet_npu_impl_.Init(wmodel, wov)) {
++    if (ifnet_npu_impl_.Init(wmodel, wov, (int)npu_flow_w_, (int)npu_flow_h_)) {
+       ifnet_npu_ = true;
++      flow_nw_ = npu_flow_w_;
++      flow_nh_ = npu_flow_h_;
++      Logf("[ifnet-npu] NPU 流网格 = %ux%u (tier=%s)", flow_nw_, flow_nh_, tier->name);
+       Logf("[ifnet-npu] NPU init 总耗时 %.2f s（compile+预热，一次性）", NowSeconds() - tn0);
+     } else {
+       npu_init_failed = true;
++      // 非 112 档 Init 失败（模型/形状/驱动）→ 再试 112x64，保证不会比旧版更差。
++      if (tier != &kNpuFlowTiers[0]) {
++        wchar_t w112[MAX_PATH]{};
++        tier_path(kNpuFlowTiers[0], w112, MAX_PATH);
++        bool ok112 = file_exists_w(w112);
++        if (!ok112) {
++          swprintf_s(w112, L"%s\\weights\\npu\\ifrnet_nowarp_out4.xml", dir);
++          ok112 = file_exists_w(w112);
++        }
++        if (ok112) {
++          Logf("[ifnet-npu] tier=%s Init 失败 → 回退 112x64 重试", tier->name);
++          npu_flow_w_ = kNpuFlowTiers[0].w;
++          npu_flow_h_ = kNpuFlowTiers[0].h;
++          const double tn1 = NowSeconds();
++          if (ifnet_npu_impl_.Init(w112, wov, (int)npu_flow_w_, (int)npu_flow_h_)) {
++            ifnet_npu_ = true;
++            flow_nw_ = npu_flow_w_;
++            flow_nh_ = npu_flow_h_;
++            tier = &kNpuFlowTiers[0];
++            Logf("[ifnet-npu] NPU 流网格 = %ux%u (tier=%s)", flow_nw_, flow_nh_, tier->name);
++            Logf("[ifnet-npu] NPU init 总耗时 %.2f s（含 112 回退重试）", NowSeconds() - tn0);
++          } else {
++            Logf("[ifnet-npu] 112x64 重试也失败（%.2f s）", NowSeconds() - tn1);
++          }
++        }
++      }
++      if (!ifnet_npu_) {
++        flow_nw_ = kIfrNW;
++        flow_nh_ = kIfrNH;
++      }
+     }
+   }
+   if (ifnet_npu_) {
+@@ -843,10 +961,13 @@
+     }
+   }
+ 
+-  // NPU 桥接 buffer：每槽 2×[3,64,112] f32 in + out4(57344 f32) out，HOST_VISIBLE|HOST_COHERENT 常驻映射。
++  // NPU 桥接 buffer：每槽 2×[3,NH,NW] f32 in + out4(8×NH×NW f32) out，HOST_VISIBLE|HOST_COHERENT 常驻映射。
+   // （分配/映射失败 → 放弃 NPU，回退 GPU ifnet / 块匹配）
+   if (ifnet_active_ && ifnet_npu_) {
+     bool ok = true;
++    const size_t npu_plane = size_t(flow_nw_) * size_t(flow_nh_);
++    const size_t npu_in_floats = 3 * npu_plane;  // 每张图；buffer = 2×
++    const size_t npu_out_floats = 8 * npu_plane;
+     // 优先 HOST_CACHED 的 host-visible coherent 类型（本机 type3=0xf）：CPU 读 npuin 的 in-buf
+     // 时 WC/非缓存内存只有 ~150MB/s（172KB 要 1.1ms）；cached 类型 memcpy 只要 ~0.02ms。
+     const VkMemoryPropertyFlags npu_props =
+@@ -861,9 +982,9 @@
+       return true;
+     };
+     for (uint32_t s = 0; s < kSlots && ok; ++s) {
+-      if (!mknpu(VkDeviceSize(2) * kIfnetNpuInFloats * sizeof(float),
++      if (!mknpu(VkDeviceSize(2) * VkDeviceSize(npu_in_floats) * sizeof(float),
+                  &ifnet_npu_in_buf_[s], &ifnet_npu_in_mem_[s])) { ok = false; break; }
+-      if (!mknpu(VkDeviceSize(kIfnetNpuOutFloats) * sizeof(float),
++      if (!mknpu(VkDeviceSize(npu_out_floats) * sizeof(float),
+                  &ifnet_npu_out_buf_[s], &ifnet_npu_out_mem_[s])) { ok = false; break; }
+       void* mp = nullptr;
+       if (vkMapMemory(device_, ifnet_npu_in_mem_[s], 0, VK_WHOLE_SIZE, 0, &mp) != VK_SUCCESS) { ok = false; break; }
+@@ -883,12 +1004,15 @@
+       }
+       ifnet_npu_impl_.Shutdown();
+       ifnet_npu_ = false;
++      flow_nw_ = kIfrNW;
++      flow_nh_ = kIfrNH;
+       initGpuIfnet();  // NPU 桥建立失败 → 现在按需创建 GPU ifnet 回退
+       ifnet_active_ = ifnet_gpu_;
+       Logf("[ifnet-npu] 桥接 buffer 分配/映射失败 → 回退 %s", ifnet_gpu_ ? "GPU ifnet" : "块匹配路径");
+     } else {
+       Logf("[ifnet-npu] 桥接 buffer x %u 槽: in %.1f KB + out %.1f KB / 槽（host-visible coherent 常驻映射）",
+-           kSlots, double(2) * kIfnetNpuInFloats * 4 / 1024.0, double(kIfnetNpuOutFloats) * 4 / 1024.0);
++           kSlots, double(2) * double(npu_in_floats) * 4 / 1024.0,
++           double(npu_out_floats) * 4 / 1024.0);
+     }
+   }
+ 
+@@ -898,7 +1022,7 @@
+       VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+       ii.imageType = VK_IMAGE_TYPE_2D;
+       ii.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+-      ii.extent = {kIfrNW, kIfrNH, 1};
++      ii.extent = {flow_nw_, flow_nh_, 1};
+       ii.mipLevels = 1;
+       ii.arrayLayers = 1;
+       ii.samples = VK_SAMPLE_COUNT_1_BIT;
+@@ -957,6 +1081,8 @@
+         ifnet_npu_impl_.Shutdown();
+         ifnet_npu_ = false;
+       }
++      flow_nw_ = kIfrNW;
++      flow_nh_ = kIfrNH;
+     } else {
+       if (ifnet_gpu_) {
+         Logf("[ifnet] 张量池 %u f16 x %u 槽 = %.1f MB", T.total, kSlots,
+@@ -964,7 +1090,7 @@
+         Logf("[ifnet] split-K partial %.2f MB x %u 槽（%u f32 / 槽）",
+              double(kSplitKMaxFloats) * 4 / 1048576.0, kSlots, kSplitKMaxFloats);
+       }
+-      if (ifnet_npu_) Logf("[ifnet-npu] 流图/掩码图就绪: %u 槽 RGBA16F %ux%u", kSlots, kIfrNW, kIfrNH);
++      if (ifnet_npu_) Logf("[ifnet-npu] 流图/掩码图就绪: %u 槽 RGBA16F %ux%u", kSlots, flow_nw_, flow_nh_);
+     }
+   }
+   return true;
+@@ -1848,19 +1974,20 @@
+ 
+ // ---------------------------------------------------------------- NPU 桥（shader 侧）
+ 
+-// npuin：uPrev/uCur → in-buf（2×[3,64,112] f32 NCHW raw RGB，布局与 NPU 输入一致）。
++// npuin：uPrev/uCur → in-buf（2×[3,NH,NW] f32 NCHW raw RGB，布局与 NPU 输入一致）。
+ // 提交后调用方必须等该 CB 的 fence 再让 CPU 读 in-buf（这里已加 SHADER_WRITE → HOST_READ 屏障）。
+ void Renderer::RecordIfnetNpuIn(VkCommandBuffer cmd, VkDescriptorSet ds, uint32_t slot) {
+   (void)slot;
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ifnet_npuin_pipeline_);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
++  const uint32_t npix = flow_nw_ * flow_nh_;
+   IfrNpuInPC p{};
+-  p.a0[0] = (int32_t)kIfrNW;
+-  p.a0[1] = (int32_t)kIfrNH;
++  p.a0[0] = (int32_t)flow_nw_;
++  p.a0[1] = (int32_t)flow_nh_;
+   p.a0[2] = 0;                             // img0_off
+-  p.a0[3] = (int32_t)kIfnetNpuInFloats;    // img1_off = 3*NW*NH
++  p.a0[3] = (int32_t)(3 * npix);           // img1_off = 3*NW*NH
+   vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+-  vkCmdDispatch(cmd, (kIfrNW * kIfrNH + 31) / 32, 1, 1);
++  vkCmdDispatch(cmd, (npix + 31) / 32, 1, 1);
+   VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+   b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+@@ -1881,10 +2008,11 @@
+   }
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ifnet_npuout_pipeline_);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &ds, 0, nullptr);
+-  const int32_t plane = (int32_t)kIfrNW * (int32_t)kIfrNH;
++  const int32_t plane = (int32_t)(flow_nw_ * flow_nh_);
++  const uint32_t npix = (uint32_t)plane;
+   IfrNpuOutPC p{};
+-  p.a0[0] = (int32_t)kIfrNW;
+-  p.a0[1] = (int32_t)kIfrNH;
++  p.a0[0] = (int32_t)flow_nw_;
++  p.a0[1] = (int32_t)flow_nh_;
+   p.a0[2] = (int32_t)width_;
+   p.a0[3] = (int32_t)height_;
+   p.a1[0] = 0;            // flow0
+@@ -1892,7 +2020,7 @@
+   p.a1[2] = 4 * plane;    // mask（已 sigmoid）
+   p.a1[3] = 5 * plane;    // res
+   vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
+-  vkCmdDispatch(cmd, (kIfrNW * kIfrNH + 31) / 32, 1, 1);
++  vkCmdDispatch(cmd, (npix + 31) / 32, 1, 1);
+   VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+   b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+   b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+@@ -2070,8 +2198,9 @@
+           std::fclose(fp);
+         }
+       };
+-      wr("npuin_e2e.bin", in0, sizeof(float) * size_t(2) * kIfnetNpuInFloats);
+-      wr("out4_e2e.bin", out4, sizeof(float) * size_t(kIfnetNpuOutFloats));
++      const size_t plane = size_t(flow_nw_) * size_t(flow_nh_);
++      wr("npuin_e2e.bin", in0, sizeof(float) * size_t(2) * 3 * plane);
++      wr("out4_e2e.bin", out4, sizeof(float) * size_t(8) * plane);
+       Logf("[ifnet-npu] dumped npuin_e2e.bin/out4_e2e.bin -> %s", ndump);
+     }
+   }
+@@ -2334,7 +2463,7 @@
+   if (lfdbg) Logf("[lowfps-dbg] 1) CB1 wait done %.1f ms (age %.1f)", wait_ms, age_ms);
+ 
+   const float* in0 = static_cast<const float*>(ifnet_npu_in_map_[slot]);
+-  const float* in1 = in0 + kIfnetNpuInFloats;
++  const float* in1 = in0 + size_t(3) * size_t(flow_nw_) * size_t(flow_nh_);
+   float* out4 = static_cast<float*>(ifnet_npu_out_map_[slot]);
+ 
+   double copy_ms = 0.0, start_ms = 0.0, inferwait_ms = 0.0, outcopy_ms = 0.0, presblk_ms = 0.0;
+@@ -2365,7 +2494,7 @@
+     if ((npu_async_fail_logs++ % 60) == 0)
+       Logf("[ifnet-npu] 异步推理失败: %s → 本帧退化输出当前帧（out4 清零: flow=0 mask=0 res=0）",
+            ifnet_npu_impl_.last_error());
+-    std::memset(out4, 0, sizeof(float) * size_t(kIfnetNpuOutFloats));
++    std::memset(out4, 0, sizeof(float) * size_t(8) * size_t(flow_nw_) * size_t(flow_nh_));
+   }
+   DumpNpuPairOnce(in0, out4);
+ 
+@@ -2827,6 +2956,9 @@
+   VkFence fence = fence_[0];
+   VkDescriptorSet ds = desc_set_[0];
+   if (fence_pending_[0]) WaitFence(0);
++  const size_t npu_plane = size_t(flow_nw_) * size_t(flow_nh_);
++  const size_t npu_in_floats = 3 * npu_plane;
++  const size_t npu_out_floats = 8 * npu_plane;
+ 
+   const int n = std::max(iters, 20);
+   double tot = 0, t_in = 0, t_inf = 0, t_call = 0, t_copy = 0, t_out = 0, max_inf = 0;
+@@ -2851,7 +2983,7 @@
+     }
+     const double d_in = (NowSeconds() - ta) * 1000.0;
+     const float* in0 = static_cast<const float*>(ifnet_npu_in_map_[0]);
+-    const float* in1 = in0 + kIfnetNpuInFloats;
++    const float* in1 = in0 + npu_in_floats;
+     float* out4 = static_cast<float*>(ifnet_npu_out_map_[0]);
+     const bool ok = ifnet_npu_impl_.Infer(in0, in1, out4);
+     const double d_inf = ifnet_npu_impl_.last_infer_ms();
+@@ -2896,7 +3028,7 @@
+   // ---- 纯 NPU 推理循环（不含 GPU 桥）----
+   {
+     const float* in0 = static_cast<const float*>(ifnet_npu_in_map_[0]);
+-    const float* in1 = in0 + kIfnetNpuInFloats;
++    const float* in1 = in0 + npu_in_floats;
+     float* out4 = static_cast<float*>(ifnet_npu_out_map_[0]);
+     for (int i = 0; i < 10; ++i) ifnet_npu_impl_.Infer(in0, in1, out4);
+     std::vector<double> ts;
+@@ -2909,8 +3041,8 @@
+     std::sort(sorted.begin(), sorted.end());
+     double sum = 0.0;
+     for (double v : ts) sum += v;
+-    Logf("[npu-bench] 平均 %.2f ms/推理 | 中位 %.2f | 最小 %.2f | 最大 %.2f (n=50, out4@112x64, 纯 NPU 不含 GPU 桥)",
+-         sum / ts.size(), sorted[sorted.size() / 2], sorted.front(), sorted.back());
++    Logf("[npu-bench] 平均 %.2f ms/推理 | 中位 %.2f | 最小 %.2f | 最大 %.2f (n=50, out4@%ux%u, 纯 NPU 不含 GPU 桥)",
++         sum / ts.size(), sorted[sorted.size() / 2], sorted.front(), sorted.back(), flow_nw_, flow_nh_);
+   }
+ 
+   // ---- 可选：落盘 npuin/out4（python 对同一对输入跑 pyov，验证 npuin 采样→NPU→out4 的语义）----
+@@ -2918,14 +3050,14 @@
+     const std::string dir(dump);
+     bool wok = false;
+     if (FILE* fp = std::fopen((dir + "\\npuin.bin").c_str(), "wb")) {
+-      wok = std::fwrite(ifnet_npu_in_map_[0], sizeof(float), size_t(2) * kIfnetNpuInFloats, fp) ==
+-            size_t(2) * kIfnetNpuInFloats;
++      wok = std::fwrite(ifnet_npu_in_map_[0], sizeof(float), size_t(2) * npu_in_floats, fp) ==
++            size_t(2) * npu_in_floats;
+       std::fclose(fp);
+     }
+     bool wok2 = false;
+     if (FILE* fp = std::fopen((dir + "\\out4.bin").c_str(), "wb")) {
+-      wok2 = std::fwrite(ifnet_npu_out_map_[0], sizeof(float), size_t(kIfnetNpuOutFloats), fp) ==
+-             size_t(kIfnetNpuOutFloats);
++      wok2 = std::fwrite(ifnet_npu_out_map_[0], sizeof(float), npu_out_floats, fp) ==
++             npu_out_floats;
+       std::fclose(fp);
+     }
+     Logf("[ifnet-bench] dumped npuin.bin / out4.bin -> %s (%s)", dump, (wok && wok2) ? "ok" : "FAIL");
+--- xmx-framegen/tools/npu_selftest.cpp
++++ xmx-framegen-q224/tools/npu_selftest.cpp
+@@ -57,7 +57,7 @@
+ 
+   const double tInit0 = NowSeconds();
+   IfnetNpu npu;
+-  if (!npu.Init(model.c_str(), ovdir.c_str())) {
++  if (!npu.Init(model.c_str(), ovdir.c_str(), kIfnetNpuLegacyW, kIfnetNpuLegacyH)) {
+     wprintf(L"INIT FAILED: %hs\n", npu.last_error());
+     return 1;
+   }
+@@ -83,10 +83,10 @@
+     }
+     std::sort(names.begin(), names.end());
+     std::vector<float> img0, img1;
+-    std::vector<float> out4(static_cast<size_t>(kIfnetNpuOutFloats));
++    std::vector<float> out4(static_cast<size_t>(kIfnetNpuLegacyOutFloats));
+     for (const std::wstring& nm : names) {
+-      if (!ReadFloats(Join(cases, nm + L"_img0.bin"), &img0, size_t(kIfnetNpuInFloats)) ||
+-          !ReadFloats(Join(cases, nm + L"_img1.bin"), &img1, size_t(kIfnetNpuInFloats))) {
++      if (!ReadFloats(Join(cases, nm + L"_img0.bin"), &img0, size_t(kIfnetNpuLegacyInFloats)) ||
++          !ReadFloats(Join(cases, nm + L"_img1.bin"), &img1, size_t(kIfnetNpuLegacyInFloats))) {
+         wprintf(L"[selftest] 读取用例失败: %ls\n", nm.c_str());
+         return 3;
+       }
+@@ -97,8 +97,8 @@
+       double lo[4] = {1e30, 1e30, 1e30, 1e30}, hi[4] = {-1e30, -1e30, -1e30, -1e30};
+       for (int p = 0; p < 8; ++p) {
+         const int g = p < 2 ? 0 : (p < 4 ? 1 : (p == 4 ? 2 : 3));
+-        for (int i = 0; i < kIfnetNpuPlane; ++i) {
+-          const float v = out4[size_t(p) * kIfnetNpuPlane + i];
++        for (int i = 0; i < kIfnetNpuLegacyPlane; ++i) {
++          const float v = out4[size_t(p) * kIfnetNpuLegacyPlane + i];
+           lo[g] = std::min(lo[g], double(v));
+           hi[g] = std::max(hi[g], double(v));
+         }
+@@ -117,10 +117,10 @@
+   // ---- 输出 host-ptr 绑定在 out4 指针切换时是否仍然正确（渲染器每槽一份 buffer 轮转）----
+   {
+     std::vector<float> a, b;
+-    std::vector<float> o1(static_cast<size_t>(kIfnetNpuOutFloats));
+-    std::vector<float> o2(static_cast<size_t>(kIfnetNpuOutFloats));
+-    if (ReadFloats(Join(cases, L"figures_img0.bin"), &a, static_cast<size_t>(kIfnetNpuInFloats)) &&
+-        ReadFloats(Join(cases, L"figures_img1.bin"), &b, static_cast<size_t>(kIfnetNpuInFloats))) {
++    std::vector<float> o1(static_cast<size_t>(kIfnetNpuLegacyOutFloats));
++    std::vector<float> o2(static_cast<size_t>(kIfnetNpuLegacyOutFloats));
++    if (ReadFloats(Join(cases, L"figures_img0.bin"), &a, static_cast<size_t>(kIfnetNpuLegacyInFloats)) &&
++        ReadFloats(Join(cases, L"figures_img1.bin"), &b, static_cast<size_t>(kIfnetNpuLegacyInFloats))) {
+       npu.Infer(a.data(), b.data(), o1.data());
+       npu.Infer(a.data(), b.data(), o2.data());   // 切换 out4 指针 → 重新绑输出
+       npu.Infer(a.data(), b.data(), o1.data());   // 再切回
+@@ -132,13 +132,13 @@
+ 
+   // ---- 2) 纯 NPU 推理基准 ----
+   {
+-    std::vector<float> img0(static_cast<size_t>(kIfnetNpuInFloats));
+-    std::vector<float> img1(static_cast<size_t>(kIfnetNpuInFloats));
++    std::vector<float> img0(static_cast<size_t>(kIfnetNpuLegacyInFloats));
++    std::vector<float> img1(static_cast<size_t>(kIfnetNpuLegacyInFloats));
+     for (size_t i = 0; i < img0.size(); ++i) {
+       img0[i] = float((i * 37u) % 251u) / 255.0f;
+       img1[i] = float((i * 53u + 11u) % 251u) / 255.0f;
+     }
+-    std::vector<float> out4(static_cast<size_t>(kIfnetNpuOutFloats));
++    std::vector<float> out4(static_cast<size_t>(kIfnetNpuLegacyOutFloats));
+     for (int i = 0; i < 20; ++i) npu.Infer(img0.data(), img1.data(), out4.data());
+     std::vector<double> ts;
+     ts.reserve(iters);

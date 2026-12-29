@@ -1,0 +1,57 @@
+--- a/shaders/interp.frag
++++ b/shaders/interp.frag
+@@ -76,10 +76,10 @@
+       float tt = clamp(pc.t, 0.05, 0.95);
+       vec2 fk = vec2(clamp(tt * 2.0, 0.0, 4.0), clamp((1.0 - tt) * 2.0, 0.0, 4.0));
+       float m = mr.x;
+-      float mc = clamp(m, 1e-6, 1.0 - 1e-6);
+-      float lg = log(mc / (1.0 - mc));
+-      lg += log((1.0 - tt) / tt);
+-      m = 1.0 / (1.0 + exp(-lg));
++      // [opt-audit] A2 mask odds reweight without log/exp:
++      // m' = odds'/(1+odds'), odds' = (m/(1-m))*((1-t)/t)
++      //    = m*(1-t) / (m*(1-t) + (1-m)*t)   (exact identity; denom >= min(t,1-t) >= 0.05)
++      m = (m * (1.0 - tt)) / (m * (1.0 - tt) + (1.0 - m) * tt);
+       vec3 w0 = texture(uPrev, (gl_FragCoord.xy + fl.xy * fk.x) * vec2(pc.inv_width, pc.inv_height)).rgb;
+       vec3 w1 = texture(uCur, (gl_FragCoord.xy + fl.zw * fk.y) * vec2(pc.inv_width, pc.inv_height)).rgb;
+       vec3 cmix = clamp(m * w0 + (1.0 - m) * w1, 0.0, 1.0);
+@@ -93,14 +93,19 @@
+         vec3 prevHere = texelFetch(uPrev, clamp(p, ivec2(0), maxp), 0).rgb;
+         float d3 = max(max(abs(cur.r - prevHere.r), abs(cur.g - prevHere.g)), abs(cur.b - prevHere.b));
+         if (d3 <= pc.ui_thr) {
+-          float hf = 0.0;
+-          ivec2 q;
+-          q = clamp(p + ivec2( 1,  0), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
+-          q = clamp(p + ivec2(-1,  0), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
+-          q = clamp(p + ivec2( 0,  1), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
+-          q = clamp(p + ivec2( 0, -1), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++          // [opt-audit] evaluate the cheap register-only wd gate BEFORE the 4 texelFetches.
++          // (A && B) order is free to swap → identical decision, but the 4 neighbor loads are
++          // skipped whenever wd < ui_wd (UI_GHOST: ~2/3 of d3-passing UI pixels).
+           float wd = max(max(abs(w0.r - w1.r), abs(w0.g - w1.g)), abs(w0.b - w1.b));
+-          if (hf >= pc.ui_hf && wd >= pc.ui_wd) cmix = cur;
++          if (wd >= pc.ui_wd) {
++            float hf = 0.0;
++            ivec2 q;
++            q = clamp(p + ivec2( 1,  0), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++            q = clamp(p + ivec2(-1,  0), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++            q = clamp(p + ivec2( 0,  1), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++            q = clamp(p + ivec2( 0, -1), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++            if (hf >= pc.ui_hf) cmix = cur;
++          }
+         }
+       }
+       outColor = vec4(cmix, 1.0);
+@@ -148,10 +153,8 @@
+     //   目标 t 的 prev 权重应乘 odds((1-t)/t) → logit' = logit + ln((1-t)/t)。t=.5 恒等。
+     float m = mr.x;
+     {
+-      float mc = clamp(m, 1e-6, 1.0 - 1e-6);
+-      float lg = log(mc / (1.0 - mc));
+-      lg += log((1.0 - tt) / tt);
+-      m = 1.0 / (1.0 + exp(-lg));
++      // [opt-audit] same odds identity as the rife branch (no log/exp)
++      m = (m * (1.0 - tt)) / (m * (1.0 - tt) + (1.0 - m) * tt);
+     }
+     vec3 base = m * w0 + (1.0 - m) * w1;
+     vec3 imgt = base + mr.yzw;

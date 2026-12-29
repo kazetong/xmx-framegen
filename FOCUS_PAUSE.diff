@@ -1,0 +1,499 @@
+--- a/xmx-framegen/src/main.cpp
++++ b/xmx-framegen-focus/src/main.cpp
+@@ -197,6 +197,33 @@
+   wchar_t buf[128]{};
+   GetClassNameW(h, buf, 128);
+   return buf;
++}
++
++// ---- [focus-pause] 前景窗口判定（只读 GetForegroundWindow；绝不 SetForegroundWindow）----
++// 严格「前台就是目标」：fg==target，或 fg 是 target 的子窗口，或 target 是 fg 的子窗口，
++// 或二者同一根窗口（borderless / Unity 子窗口 / owner 链的常见形态）。
++static bool IsTargetForegroundNow(HWND target) {
++  HWND fg = GetForegroundWindow();
++  if (!fg || !target) return false;
++  if (fg == target) return true;
++  if (IsChild(target, fg)) return true;
++  if (IsChild(fg, target)) return true;
++  return GetAncestor(fg, GA_ROOT) == GetAncestor(target, GA_ROOT);
++}
++// 日志用的进程名标签：小写、空格→下划线、非 ASCII→'?'（[fg] 一行用 %s，避免空格把字段拆碎）
++static std::string ProcLabelForLog(HWND h) {
++  if (!h) return std::string("none");
++  std::wstring w = ProcessName(h);
++  std::string s;
++  for (wchar_t c : w) {
++    if (c == L' ') c = L'_';
++    if (c >= 32 && c < 127)
++      s.push_back(static_cast<char>(c));
++    else if (c >= 128)
++      s.push_back('?');
++  }
++  if (s.empty()) s = "none";
++  return s;
+ }
+ 
+ // 窗口是否盖住了整块显示器（全屏/最大化）——自动选目标时优先"窗口化/无边框"的窗口
+@@ -1781,6 +1808,70 @@
+   double fps_t0 = NowSeconds();
+   uint32_t fps_count = 0;
+ 
++  // ---- [focus-pause] 失焦保护的开关/状态/日志计数 ----
++  // XMX_FOCUS_PAUSE 默认开；XMX_FOCUS_PAUSE_MS 默认 500；XMX_FOCUS_TEST=1 强制当作失焦（测试钩子）。
++  const bool focus_pause_enabled = EnvFlag("XMX_FOCUS_PAUSE", true);
++  const double focus_pause_ms = std::max(0.0, static_cast<double>(EnvInt("XMX_FOCUS_PAUSE_MS", 500)));
++  const bool focus_test_force = EnvFlag("XMX_FOCUS_TEST", false);
++  bool focus_paused = false;
++  double focus_lost_since = 0.0;   // 本轮连续失焦起点（回前台立即清零）
++  double focus_pause_t0 = 0.0;     // 本轮暂停起点
++  uint32_t focus_pause_count = 0, focus_resume_count = 0;
++  INT64 lastSrcGapTs = 0;          // [srcgap] 上一张源帧的 SystemRelativeTime（100ns）
++  uint64_t lastFgSignals = 0, lastFgAttempts = 0;
++  double lastFocusLogT = 0.0;
++  // 清掉失焦/暂停期间积累的帧时序、统计窗、低帧节拍、guard/退避状态（暂停进入 & 回前台恢复时调用）。
++  // 其余累计计数（暂停/恢复次数、guard 切换总数、退避事件总数）保留作诊断。
++  auto focus_reset_runtime = [&](double tNow) {
++    renderer.ResetHistory();
++    prev_hold_tex = -1;
++    gov.Reset();
++    lowfps_guard_on = false;
++    guard_win_pairs = 0;
++    lowfps_win_span_n = 0;
++    lowfps_win_span_sum = 0.0;
++    for (auto& h : lowfps_hist) h = 0;
++    lowfps_win_n = lowfps_win_frames = lowfps_drive_n = 0;
++    lowfps_win_dt_sum = 0.0;
++    lowfps_last_dt = 0.0;
++    lowfps_last_acc = 0.0;
++    last_rendered_src_ts = 0;
++    last_rendered_slot = -1;
++    ema_pair_ms = 0.0;
++    last_pair_wall = 0.0;
++    last_capture = 0.0;
++    ema_dt = 1.0 / double(display_hz);
++    fps_t0 = tNow;
++    fps_count = 0;
++    stat_t0 = 0.0;
++    stat_g = 0;
++    lat_sum = lat_max = 0.0;
++    lat_n = 0;
++    grab_gap_sum = grab_gap_max = grab_gap_min = 0.0;
++    grab_gap_n = 0;
++    lastDrainDropped = capture.drain_dropped();
++    lastDrainEvents = capture.drain_events();
++    lastSrcGapTs = 0;
++    capture.reset_source_stats();
++    sumFence = sumCopy = sumRender = sumGrab = 0.0;
++    sumSleep1 = sumRel = sumSpin = sumZ = sumStat = sumPeek = sum2s = sumIter = 0.0;
++    sumEvWait = 0.0;
++    nEvWait = 0;
++    sumFenceGrab = sumFenceRender = 0.0;
++    nFenceGrab = nFenceRender = 0;
++    loopCount = 0;
++    lastAttempts = capture.grab_attempts();
++    lastGrabbed = capture.grab_frames();
++    lastRawNew = capture.grab_new_frames();
++    lastCopyWait = capture.copy_wait_ms();
++    lastTimeouts = capture.grab_timeouts();
++    lastNoFrame = capture.grab_no_frame();
++    last_seen_mult = g_force_mult;
++    last_flow = last_refine = last_render = 0;
++    disp_fence = disp_copy = disp_render = disp_grab = 0;
++    disp_to = disp_nf = 0;
++  };
++
+   // ---- [resize] 窗口尺寸/无边框切换 → 重建 WGC 采集 + 渲染器 + 覆盖层 ----
+   // 旧逻辑：0.5s 跟随块只跟 left/top，宽高仍用初始化时的 capture.width()/height()；WGC 帧池也按旧尺寸建
+   // → 窗口 1282×759 → 1920×1080 后采集/覆盖层都不跟随。这里做完整重建：
+@@ -1965,6 +2056,9 @@
+     last_pair_wall = 0.0;
+     grab_gap_sum = grab_gap_max = grab_gap_min = 0.0;
+     grab_gap_n = 0;
++    lastSrcGapTs = 0;  // [focus-pause] 重建后源帧时间戳基准清空（别把重建间隙算成 [srcgap]）
++    lastFgSignals = 0;
++    lastFgAttempts = 0;
+     lastDrainDropped = lastDrainEvents = 0;  // Capture::Shutdown / WgcCapture::Shutdown 已清零 drain 计数
+     lastResizeT = NowSeconds();  // 重建完成后才开始计 1.5s 限频窗（NPU 模式重建 ~5s）
+     poolExhaustSince = 0.0;  // [pool-fix] 重建后重新计「连续耗尽」时长
+@@ -2069,6 +2163,76 @@
+     }
+     return false;
+   };
++
++  // ---- [focus-pause / present-stall] 暂停/冷却分支共用的轻量巡检 ----
++  //   0.5s auto_tick 照常（若用户切到另一个游戏目标 → 自动切换后下一轮恢复）；
++  //   在途 present 的 WGC 池纹理只做非阻塞回收（TryRetirePresent 绝不 Sleep/等 worker）。
++  auto pause_housekeeping = [&](double tNow) {
++    if (g_auto_target && g_capture_wgc && !autoWaiting && tNow - autoLastTickT >= 0.5) {
++      autoLastTickT = tNow;
++      auto_tick(tNow);
++    }
++    if (capture.zero_copy() && rel_n > 0) {
++      int w = 0;
++      for (int i = 0; i < rel_n; ++i) {
++        if (renderer.TryRetirePresent(rel_slot[i])) {
++          renderer.TryWaitFence(rel_slot[i]);
++          capture.ReleaseTexture((int)rel_tex[i]);
++        } else {
++          rel_tex[w] = rel_tex[i];
++          rel_slot[w] = rel_slot[i];
++          ++w;
++        }
++      }
++      rel_n = w;
++    }
++  };
++  // 把已 Grab、还没渲染（pending[]）的 WGC 池纹理归还帧池（未提交过 present，无需等 fence）。
++  auto release_pending_frames = [&]() -> int {
++    int n = 0;
++    for (uint32_t s = 0; s < Capture::kSlots; ++s) {
++      if (!pending[s]) continue;
++      if (capture.zero_copy()) capture.ReleaseTexture((int)frame_tex[s]);
++      pending[s] = false;
++      frame_tex[s] = 0;
++      frame_src_ts[s] = 0;
++      ++n;
++    }
++    return n;
++  };
++
++  // ---- [present-stall] 呈现阻塞看门狗（失焦之外的另一条根因路径）----
++  // 现场：前台=游戏也会偶发「呈现 285–925ms / worker阻塞 100–925ms / 渲染掉到 8–30fps」，
++  //   用户按 F 关→开即恢复（= 停抓/停渲/present 一小段 + ResetHistory/gov.Reset）。
++  //   自动复现这条恢复路径：先「toggle 式」软复位（停 500ms）；若 8s 内再次 stall → 升级为
++  //   rebuild_for_resize（Shutdown/Init 重建 swapchain + present worker 队列）。
++  //   XMX_PRESENT_STALL_WATCHDOG=0 关闭；XMX_PRESENT_STALL_MS 默认 100；XMX_PRESENT_STALL_COOLDOWN_MS 默认 500。
++  const bool stall_wd_on = EnvFlag("XMX_PRESENT_STALL_WATCHDOG", true);
++  const double stall_block_ms = EnvDouble("XMX_PRESENT_STALL_MS", 100.0);
++  const double stall_cooldown_ms = EnvDouble("XMX_PRESENT_STALL_COOLDOWN_MS", 500.0);
++  int stall_streak = 0;
++  int stall_soft_n = 0, stall_rebuild_n = 0;
++  double stall_last_soft_t = 0.0;
++  double stall_cooldown_until = 0.0;
++  double stall_win_ignore_until = NowSeconds() + 4.0;  // 启动/复位后的 1s-fps 判据静默期
++  double stall_grace_until = NowSeconds() + 4.0;       // 启动/复位/回前台后的「逐对呈现>阈值」静默期
++  double stall_win_t0 = 0.0;                          // 1s 窗渲染 fps 的窗起点
++  uint32_t stall_win_n = 0;
++  bool stall_reset_due = false;
++  // 测试钩子 XMX_PRESENT_STALL_TEST_AT=<秒>[,<秒>...]：到点强制标记一次 stall 复位
++  //   （用于离线/现场验证 软复位 → 8s 内再次 → rebuild 的升级链，不需要真的把 present 堵住）。
++  std::vector<double> testStallAts;
++  if (const char* e = std::getenv("XMX_PRESENT_STALL_TEST_AT")) {
++    for (const char* p = e; *p;) {
++      char* end = nullptr;
++      const double v = std::strtod(p, &end);
++      if (end == p) { ++p; continue; }
++      if (v > 0.0) testStallAts.push_back(v);
++      p = end;
++      while (*p == ',' || *p == ' ' || *p == ';') ++p;
++    }
++  }
++  size_t testStallIdx = 0;
+ 
+   MSG msg{};
+   bool running = true;
+@@ -2213,6 +2377,144 @@
+       sumStat += NowSeconds() - tStat0;
+     }
+ 
++    // ================= [focus-pause] 失焦保护 =================
++    // 现场证据：切到别的窗口后，绝区零自身降到 20–30fps；同时被遮挡的 FIFO present 会阻塞在
++    //   vkQueuePresentKHR（worker阻塞 0.9s / 等图 0.56s）→ 主循环 acquire 死等 → 整条 GPU/NPU
++    //   流水线被拖住 → 采集读数掉到 6–8fps。这里在「连续失焦 ≥ XMX_FOCUS_PAUSE_MS（默认 500ms）」
++    //   后停止 Grab/RenderPair/present（不再制造会阻塞的 present），回前台立即恢复并清低帧状态。
++    //   只读 GetForegroundWindow（+ IsChild/GetAncestor 兼容 borderless/child），绝不抢焦点。
++    //   XMX_FOCUS_PAUSE=0 关闭（旧行为）；XMX_FOCUS_TEST=1 强制当作失焦（测试钩子）。
++    {
++      const double tFoc = NowSeconds();
++      const HWND fgW = GetForegroundWindow();
++      const bool fgStrict = IsTargetForegroundNow(target_window);
++      const bool fgOwn = fgW && IsOurWindow(fgW);  // 覆盖层/面板自己拿到焦点：不算失焦
++      const bool fgMatchNow = focus_test_force ? false : (fgStrict || fgOwn);
++      if (!focus_pause_enabled) {
++        focus_lost_since = 0.0;
++      } else if (fgMatchNow) {
++        focus_lost_since = 0.0;
++        if (focus_paused) {
++          focus_paused = false;
++          ++focus_resume_count;
++          focus_reset_runtime(tFoc);
++          stall_win_t0 = 0.0;
++          stall_win_n = 0;
++          stall_win_ignore_until = tFoc + 2.0;
++          stall_grace_until = tFoc + 1.5;
++          lastFocusLogT = 0.0;
++          Logf("[focus] 回前台 → 恢复渲染/present（暂停 %.2fs；pause=%u resume=%u；已清 cadence/guard/EMA）",
++               tFoc - focus_pause_t0, focus_pause_count, focus_resume_count);
++          update_stats(0.0);
++        }
++      } else {
++        if (focus_lost_since <= 0.0) focus_lost_since = tFoc;
++        if (!focus_paused && (tFoc - focus_lost_since) * 1000.0 >= focus_pause_ms) {
++          focus_paused = true;
++          focus_pause_t0 = tFoc;
++          ++focus_pause_count;
++          // 尚未渲染的 Grab 帧（pending[]）直接归还 WGC 池：它们没有提交过 present，无需等 fence。
++          const int pendingFreed = release_pending_frames();
++          focus_reset_runtime(tFoc);
++          stall_reset_due = false;
++          stall_win_t0 = 0.0;
++          stall_win_n = 0;
++          lastFocusLogT = tFoc;
++          Logf("[focus] 失焦 ≥%.0fms → 暂停 Grab/RenderPair/present（fg=%s hwnd_match=%d forced=%d；"
++               "归还待渲染帧 %d，在途 rel=%d；不 present → 不再堵 FIFO）",
++               focus_pause_ms, ProcLabelForLog(fgW).c_str(), fgStrict ? 1 : 0,
++               focus_test_force ? 1 : 0, pendingFreed, rel_n);
++          stats.SetText(L"xmx-framegen  失焦暂停\n游戏窗口不在前台 → 已停止抓帧/渲染/present\n"
++                        L"（回前台立即恢复；Ctrl+Alt+Q 退出）");
++        }
++      }
++      if (focus_paused) {
++        // 暂停分支：不 Grab / 不 RenderPair / 不 present；消息泵在循环顶部照常泵（热键有效）。
++        pause_housekeeping(tFoc);
++        // 暂停窗也每 2s 打一行 [fg]（evt = FrameArrived 事件数；grabpoll = Grab 轮询数 → 暂停时 0）
++        if (tFoc - lastFocusLogT >= 2.0) {
++          lastFocusLogT = tFoc;
++          const uint64_t sigNow = capture.frame_signals_total();
++          const uint64_t attNow = capture.grab_attempts();
++          Logf("[fg] fg=%s/%s hwnd_match=%d iconic=%d visible=%d paused=1 forced=%d | evt=%llu grabpoll=%llu | 暂停 %.1fs",
++               fgStrict ? "game" : "other", ProcLabelForLog(fgW).c_str(), fgStrict ? 1 : 0,
++               IsIconic(target_window) ? 1 : 0,
++               IsWindowVisible(target_window) ? 1 : 0, focus_test_force ? 1 : 0,
++               (unsigned long long)(sigNow >= lastFgSignals ? sigNow - lastFgSignals : sigNow),
++               (unsigned long long)(attNow >= lastFgAttempts ? attNow - lastFgAttempts : attNow),
++               tFoc - focus_pause_t0);
++          lastFgSignals = sigNow;
++          lastFgAttempts = attNow;
++        }
++        Sleep(10);
++        continue;
++      }
++    }
++
++    // ================= [present-stall] 呈现阻塞看门狗 =================
++    // 触发判据（在看门狗变量注释处）：单对「呈现」>100ms / worker阻塞>100ms / 1s 窗渲染 <20fps。
++    // 处置：先「toggle 式」软复位（停 Grab/RenderPair/present 500ms + 清 history/gov/EMA）；
++    //   8s 内再次 stall → rebuild_for_resize("present-stall watchdog") 重建 swapchain + present worker。
++    if (stall_wd_on && testStallIdx < testStallAts.size() &&
++        NowSeconds() - tRunStart >= testStallAts[testStallIdx]) {
++      ++testStallIdx;
++      Logf("[present-stall] 测试钩子 #%zu (%.2fs) → 强制标记复位", testStallIdx,
++           NowSeconds() - tRunStart);
++      stall_reset_due = true;
++    }
++    if (stall_wd_on && stall_reset_due) {
++      stall_reset_due = false;
++      const double tSt = NowSeconds();
++      stall_streak = 0;
++      stall_win_t0 = 0.0;
++      stall_win_n = 0;
++      const double sinceSoft = stall_last_soft_t > 0.0 ? tSt - stall_last_soft_t : 1e9;
++      if (sinceSoft < 8.0) {
++        ++stall_rebuild_n;
++        stall_last_soft_t = 0.0;
++        Logf("[present-stall] 软复位后 %.1fs 内再次阻塞 → rebuild（重建 swapchain + present worker；第 %d 次）",
++             sinceSoft, stall_rebuild_n);
++        if (!rebuild_for_resize("present-stall watchdog")) {
++          rebuild_due = true;
++          rebuild_fails = 0;
++          t_rebuild_retry = NowSeconds() + 1.0;
++        } else {
++          // stall 重建不占「同尺寸最多自动重建 2 次」的 resize 预算
++          sameWrRebuilds = 0;
++          lastRebuildWrW = 0;
++          lastRebuildWrH = 0;
++          stall_win_ignore_until = NowSeconds() + 4.0;
++          stall_grace_until = NowSeconds() + 2.0;
++          Logf("[present-stall] rebuild 完成 → 恢复（第 %d 次）", stall_rebuild_n);
++        }
++      } else {
++        ++stall_soft_n;
++        stall_last_soft_t = tSt;
++        const int pendingFreed = release_pending_frames();
++        focus_reset_runtime(tSt);
++        stall_cooldown_until = tSt + stall_cooldown_ms / 1000.0;
++        stall_win_ignore_until = stall_cooldown_until + 2.0;
++        stall_grace_until = stall_cooldown_until + 1.5;
++        Logf("[present-stall] 触发 → toggle 式软复位（停 Grab/RenderPair/present %.0fms；"
++             "归还待渲染帧 %d，在途 rel=%d；清 history/gov/EMA；第 %d 次）",
++             stall_cooldown_ms, pendingFreed, rel_n, stall_soft_n);
++        stats.SetText(L"xmx-framegen  呈现阻塞 → 自动软复位\n已暂停抓帧/渲染/present，避免 FIFO 堵死\n");
++      }
++      continue;
++    }
++    if (stall_cooldown_until > 0.0) {
++      const double tSt = NowSeconds();
++      if (tSt < stall_cooldown_until) {
++        pause_housekeeping(tSt);
++        Sleep(10);
++        continue;
++      }
++      stall_cooldown_until = 0.0;
++      focus_reset_runtime(tSt);
++      Logf("[present-stall] 软复位冷却结束（%.0fms）→ 恢复抓帧/渲染/present", stall_cooldown_ms);
++      update_stats(0.0);
++    }
++
+     // [selftest] XMX_TEST_REBUILD_AT=<秒>[,<秒>...]：到点强制走一次 rebuild_for_resize
+     // （DDA 下验证 Shutdown→Init 重入；多次可验证重复重建）
+     if (testRebuildIdx < testRebuildAts.size() &&
+@@ -2317,6 +2619,19 @@
+       const INT64 src_ts = capture.last_grab_src_time();
+       frame_src_ts[c] = src_ts;
+       if (src_ts > 0) {
++        // [focus-pause] 源帧间隔 >150ms 才打一行（dt = 本张源帧时间戳 − 上一张；含运行秒/墙钟/前台）
++        if (lastSrcGapTs > 0 && src_ts > lastSrcGapTs) {
++          const double sdt_ms = double(src_ts - lastSrcGapTs) / 10000.0;
++          if (sdt_ms > 150.0) {
++            SYSTEMTIME st{};
++            GetLocalTime(&st);
++            Logf("[srcgap] t=%.2fs wall=%02u:%02u:%02u.%03u dt=%.1fms fg=%s match=%d forced=%d",
++                 NowSeconds() - tRunStart, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
++                 sdt_ms, ProcLabelForLog(GetForegroundWindow()).c_str(),
++                 IsTargetForegroundNow(target_window) ? 1 : 0, focus_test_force ? 1 : 0);
++          }
++        }
++        lastSrcGapTs = src_ts;
+         // [grab] gap = 源帧时间戳 → Grab 完成（direct backlog 探针）
+         const double gap = (QpcNow100ns() - double(src_ts)) / 10000.0;
+         if (gap > -1000.0 && gap < 60000.0) {
+@@ -2584,6 +2899,42 @@
+                    gov.cfg.backoff_hold_s);
+             }
+           }
++          // [present-stall] 逐对看门狗：单对「呈现」墙钟 >100ms → 标记复位；
++          //   另外统计 1s 窗的渲染 fps，<20 → 也标记复位（复位后 2–4s 静默期不判，避开启动/重建）。
++          if (stall_wd_on) {
++            const double tW = NowSeconds();
++            if (tW >= stall_grace_until) {
++              const double presNow = double(renderer.last_present_ms());
++              if (presNow > stall_block_ms) {
++                ++stall_streak;
++                if (!stall_reset_due) {
++                  Logf("[present-stall] 本对呈现 %.1f ms > %.0f ms（连续 %d；等图 %.1f / 单帧 %.1f ms）→ 标记复位",
++                       presNow, stall_block_ms, stall_streak, double(renderer.last_acquire_ms()),
++                       double(renderer.last_gpu_ms()));
++                  stall_reset_due = true;
++                }
++              } else {
++                stall_streak = 0;
++              }
++              if (stall_win_t0 <= 0.0) stall_win_t0 = tW;
++              ++stall_win_n;
++              const double wdt = tW - stall_win_t0;
++              if (wdt >= 1.0) {
++                const double wfps = double(stall_win_n) / wdt;
++                if (wfps < 20.0 && !stall_reset_due && tW > stall_win_ignore_until) {
++                  Logf("[present-stall] 1s 窗渲染 %.1f fps < 20（n=%u）→ 标记复位", wfps, stall_win_n);
++                  stall_reset_due = true;
++                }
++                stall_win_t0 = tW;
++                stall_win_n = 0;
++              }
++            } else {
++              // 静默期（刚恢复/刚重建）：重新开 1s 窗，不计 stall。
++              stall_streak = 0;
++              stall_win_t0 = tW;
++              stall_win_n = 0;
++            }
++          }
+         }
+       }
+       pending[r] = false;
+@@ -2706,6 +3057,23 @@
+                renderer.last_wait_ms(), renderer.last_gpu_ms(), capture.source_frame_ms(),
+                capture.source_fps());
+         }
++        // [focus-pause] 2s 窗的「前台/遮挡」证据行：hwnd_match 严格按 GetForegroundWindow()==target/
++        // 子窗口链判定；fg 前缀 game/ 还是 other/ 便于 grep；evt=FrameArrived 事件数、grabpoll=Grab 轮询数。
++        {
++          const HWND fgNow = GetForegroundWindow();
++          const bool fgStrictNow = IsTargetForegroundNow(target_window);
++          const uint64_t sigNow = capture.frame_signals_total();
++          const uint64_t attNow = capture.grab_attempts();
++          Logf("[fg] fg=%s/%s hwnd_match=%d iconic=%d visible=%d paused=%d forced=%d | evt=%llu grabpoll=%llu",
++               fgStrictNow ? "game" : "other", ProcLabelForLog(fgNow).c_str(), fgStrictNow ? 1 : 0,
++               IsIconic(target_window) ? 1 : 0, IsWindowVisible(target_window) ? 1 : 0,
++               focus_paused ? 1 : 0, focus_test_force ? 1 : 0,
++               (unsigned long long)(sigNow >= lastFgSignals ? sigNow - lastFgSignals : sigNow),
++               (unsigned long long)(attNow >= lastFgAttempts ? attNow - lastFgAttempts : attNow));
++          lastFgSignals = sigNow;
++          lastFgAttempts = attNow;
++          lastFocusLogT = NowSeconds();
++        }
+         {
+           const uint64_t a = capture.grab_attempts();
+           const uint64_t g = capture.grab_frames();
+@@ -2863,7 +3231,18 @@
+                    ps.swwait_avg_ms, ps.swwait_max_ms, ps.swwait_n, ps.qwait_avg_ms, ps.qwait_n,
+                    ps.acq_avg_ms);
+             }
++            // [present-stall] worker 的 vkQueuePresentKHR 阻塞 max > 阈值 → 标记复位
++            if (stall_wd_on && ps.wblk_max_ms > stall_block_ms && !stall_reset_due) {
++              Logf("[present-stall] worker阻塞 max %.1f ms > %.0f ms（avg %.1f, n=%u）→ 标记复位",
++                   ps.wblk_max_ms, stall_block_ms, ps.wblk_avg_ms, ps.wblk_n);
++              stall_reset_due = true;
++            }
+           }
++        }
++        // [present-stall] 2s 窗渲染 fps <20 → 也标记复位（1s 窗判据在逐对看门狗里）
++        if (stall_wd_on && fps < 20.0 && now > stall_win_ignore_until && !stall_reset_due) {
++          Logf("[present-stall] 2s 窗渲染 %.1f fps < 20 → 标记复位", fps);
++          stall_reset_due = true;
+         }
+         // [lowfps-cadence] 分数节拍窗摘要（默认 1 行/2s；XMX_LOWFPS_AUTO=0 时不打）：
+         //   本窗帧数分布 / 平均倍率 / 实际输出 fps / 均 dt / 末对 dt→frames(acc) / 源 EMA。
+--- a/xmx-framegen/src/wgc_capture.h
++++ b/xmx-framegen-focus/src/wgc_capture.h
+@@ -41,6 +41,12 @@
+   // WGC 帧自带的时间戳 -> 源窗口实际出帧间隔（与我们的轮询频率无关）
+   double source_frame_ms() const { return src_frame_ms_; }
+   double source_fps() const { return src_fps_; }
++  // [focus-pause] 失焦暂停前后清源帧 EMA 基准：暂停期间不抓帧，失焦期的低 fps 读数不能带进恢复窗
++  void ResetSourceStats() {
++    last_src_time_ = 0;
++    src_frame_ms_ = 0.0;
++    src_fps_ = 0.0;
++  }
+   // [resize] 抓到的帧尺寸与初始化时不一致（窗口 resize / 无边框切换）→ 上层重建
+   bool size_changed() const { return size_changed_; }
+   // 零拷贝：某池纹理最近一帧的 SystemRelativeTime（100ns 单位，QPC 时基）；
+@@ -69,6 +75,8 @@
+     double wait_ms = 0, wait_block_ms = 0;
+   };
+   void take_prof(Prof* out);
++  // [focus-pause] FrameArrived 累计次数（只读；[fg] 行拿它和 Grab 轮询数对照：事件有、但没帧 / 没抓）
++  uint64_t frame_signals_total() const;
+ 
+  private:
+   // 读帧的 SystemRelativeTime(100ns) 并更新源帧间隔 EMA；返回该时间戳（无则 0）
+--- a/xmx-framegen/src/wgc_capture.cpp
++++ b/xmx-framegen-focus/src/wgc_capture.cpp
+@@ -276,6 +276,12 @@
+   prof_ = Prof{};
+ }
+ 
++uint64_t WgcCapture::frame_signals_total() const {
++  if (!frame_handler_) return 0;
++  return (uint64_t)(ULONG)InterlockedCompareExchange(
++      &static_cast<FrameArrivedHandler*>(frame_handler_)->signals, 0, 0);
++}
++
+ bool WgcCapture::InstallFrameEvent() {
+   static const bool on = EnvFlag("XMX_WGC_EVENT", true);
+   if (!on || !pool_) return false;
+--- a/xmx-framegen/src/capture.h
++++ b/xmx-framegen-focus/src/capture.h
+@@ -44,6 +44,12 @@
+   // WGC 源窗口实际出帧率（由帧时间戳算出；DDA 模式返回 0）
+   double source_fps() const { return wgc_mode_ ? wgc_.source_fps() : 0.0; }
+   double source_frame_ms() const { return wgc_mode_ ? wgc_.source_frame_ms() : 0.0; }
++  // [focus-pause] 失焦暂停前后清 WGC 源帧 EMA（DDA 无此统计，空操作）
++  void reset_source_stats() {
++    if (wgc_mode_) wgc_.ResetSourceStats();
++  }
++  // [focus-pause] FrameArrived 事件累计数（窗口对照：事件数 vs Grab 轮询数）
++  uint64_t frame_signals_total() const { return wgc_mode_ ? wgc_.frame_signals_total() : 0; }
+   // 最近一次成功 Grab 的源帧时间戳（100ns，QPC 时基）：WGC=SystemRelativeTime，DDA=LastPresentTime；0=无
+   INT64 last_grab_src_time() const { return last_grab_src_time_; }
+   // [opt-p0] WGC 有界 drain 诊断（DDA 恒 0）——透传 WgcCapture

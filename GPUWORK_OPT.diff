@@ -1,0 +1,154 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1547,4 +1547,9 @@
+   uint32_t rel_slot[4] = {};
+   int rel_n = 0;
++  // [opt-gpuwork] prev 直采（XMX_PREV_DIRECT，默认开；=0 回旧的全屏 prev 拷贝）：
++  //   prev_hold_tex = 上一对渲染帧的 WGC 池纹理；本对的 uPrev 直接绑它、并保活到本对 present
++  //   fence 完成（把它的 rel_slot 改成消费它的那一对 r）。rel 循环跳过它，不许提前 ReleaseTexture。
++  int prev_hold_tex = -1;
++  static const bool prev_direct_on = EnvFlag("XMX_PREV_DIRECT", true);
+   double sumFence = 0, sumCopy = 0, sumRender = 0, sumGrab = 0;
+   // [opt7] main-loop 时间归因（诊断用；[loop2]）：每 2s 窗各段合计
+@@ -1743,4 +1748,5 @@
+     }
+     renderer.ResetHistory();
++    prev_hold_tex = -1;  // [opt-gpuwork] 池纹理全部换新（capture.Shutdown）→ 旧 pin 作废
+     for (auto& pb : pending) pb = false;
+     for (auto& t : frame_tex) t = 0;
+@@ -1918,4 +1924,5 @@
+       g_fg_on = !g_fg_on;
+       renderer.ResetHistory();
++      prev_hold_tex = -1;  // [opt-gpuwork] 重开后的第一对走旧拷贝路径（have_prev_=false → 1x 不读 uPrev）
+       // 关闭期间不采集，重开时重置间隔统计，否则 EMA 会把停顿算进帧间隔
+       last_capture = 0.0;
+@@ -2014,4 +2021,11 @@
+       int w = 0;
+       for (int i = 0; i < rel_n; ++i) {
++        // [opt-gpuwork] prev 直采：prev_hold_tex 还要被下一对（uPrev）读 → 先不释放，留在 rel 里。
++        if (prev_direct_on && (int)rel_tex[i] == prev_hold_tex) {
++          rel_tex[w] = rel_tex[i];
++          rel_slot[w] = rel_slot[i];
++          ++w;
++          continue;
++        }
+         // 零拷贝：present CB（interp.frag 的 uCur）也读 WGC 池纹理，
+         // 必须等 present fence 完成才能 ReleaseTexture（原来只等了 compute fence）。
+@@ -2239,9 +2253,12 @@
+         sumSpin += NowSeconds() - tSpin0;
+         renderer.SetSlotTexture(r, frame_tex[r]);
+-      }
++        // [opt-gpuwork] prev 直采：uPrev 直接绑上一对渲染帧的池纹理（不拷贝）→ RecordPrevCopy 短路。
++        if (prev_direct_on && prev_hold_tex >= 0) renderer.SetSlotPrevTexture(r, (uint32_t)prev_hold_tex);
++      }
++      bool renderOk = false;
+       if (!g_diag) {
+         const double tr0 = NowSeconds();
+         // [opt-p0] 把本对（槽 r）在 Grab 时快照的源帧时间戳随 RenderPair 带进 NpuPendingPair.src_ts
+-        const bool renderOk = renderer.RenderPair(frames, r, frame_src_ts[r]);
++        renderOk = renderer.RenderPair(frames, r, frame_src_ts[r]);
+         sumRender += NowSeconds() - tr0;
+         if (!renderOk) {
+@@ -2255,4 +2272,5 @@
+             break;
+           }
++          prev_hold_tex = -1;  // [opt-gpuwork] 新渲染器无 prev 绑定 → 回旧拷贝路径
+         } else {
+           // [lat] 修口径：用「本次 RenderPair 真正 Finish 的那一对」在 Start 时快照的源帧时间戳
+@@ -2293,10 +2311,25 @@
+       }
+       pending[r] = false;
++      // [opt-gpuwork] prev 直采：本对（r）用 prev_hold_tex 当 uPrev → 旧 pin 的释放改为
++      // 由本对 present fence 门控（rel_slot=i→r），随后把 pin 推进到本对纹理。
++      if (prev_direct_on && capture.zero_copy() && renderOk) {
++        if (prev_hold_tex >= 0) {
++          for (int i = 0; i < rel_n; ++i)
++            if ((int)rel_tex[i] == prev_hold_tex) rel_slot[i] = r;
++        }
++        prev_hold_tex = (int)frame_tex[r];
++      }
+       if (capture.zero_copy()) {
+         if (rel_n >= 4) {  // 满了：强制回收最老的（正常不会走到）
+-          renderer.WaitFence(rel_slot[0]);
+-          while (!renderer.TryRetirePresent(rel_slot[0])) Sleep(0);
+-          capture.ReleaseTexture((int)rel_tex[0]);
+-          for (int i = 1; i < rel_n; ++i) {
++          // [opt-gpuwork] 不能回收还在被下一对 uPrev 引用的 pin → 从第一条非 pin 开始。
++          int k = 0;
++          if (prev_direct_on) {
++            while (k < rel_n && (int)rel_tex[k] == prev_hold_tex) ++k;
++            if (k >= rel_n) k = 0;
++          }
++          renderer.WaitFence(rel_slot[k]);
++          while (!renderer.TryRetirePresent(rel_slot[k])) Sleep(0);
++          capture.ReleaseTexture((int)rel_tex[k]);
++          for (int i = k + 1; i < rel_n; ++i) {
+             rel_tex[i - 1] = rel_tex[i];
+             rel_slot[i - 1] = rel_slot[i];
+@@ -2592,4 +2625,5 @@
+   FillCaptureCfg(cfg, capture);
+         if (!renderer.Init(cfg)) break;
++        prev_hold_tex = -1;  // [opt-gpuwork] 新渲染器无 prev 绑定 → 回旧拷贝路径
+       } else {
+         const double tSl0 = NowSeconds();
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -1558,4 +1558,25 @@
+ }
+ 
++// [opt-gpuwork] prev 直采：uPrev（binding 0）直接绑上一对渲染帧的 WGC 池纹理，
++// 配合 RecordPrevCopy 的短路：去掉每对一次全屏 prev 拷贝（8MB 读 + 8MB 写）。
++// 生命周期：main 在调用前已 TryRetirePresent(slot)（本槽 present 已完成，描述符可改）；
++// 该 prev 纹理由 main 的 rel 列表保活到「消费它的一对」present fence 完成才 ReleaseTexture。
++void Renderer::SetSlotPrevTexture(uint32_t slot, uint32_t tex) {
++  if (slot >= kSlots || tex >= (uint32_t)capture_count_) return;
++  // 注意：不能做「slot_prev_tex_[slot]==tex 就跳过」的缓存——数组零初始化，首次传 tex=0 会被误判
++  // 成「已绑过」而留下未初始化的 prev_view_ 绑定（2026-12-18 dump 验证抓到的真 bug）。
++  slot_prev_tex_[slot] = tex;
++  prev_direct_active_ = true;
++  if (!device_ || !desc_set_[slot]) return;
++  VkDescriptorImageInfo ii{sampler_, capture_view_[tex], VK_IMAGE_LAYOUT_GENERAL};
++  VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++  w.dstSet = desc_set_[slot];
++  w.dstBinding = 0;  // uPrev
++  w.descriptorCount = 1;
++  w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++  w.pImageInfo = &ii;
++  vkUpdateDescriptorSets(device_, 1, &w, 0, nullptr);
++}
++
+ // ---------------------------------------------------------------- ifnet 推理录制
+ 
+@@ -2046,4 +2067,7 @@
+ // 保存当前帧供下一轮做 prev（含 prev_image_ 的写后读屏障，与原路径一致）
+ void Renderer::RecordPrevCopy(VkCommandBuffer cmd, uint32_t slot) {
++  // [opt-gpuwork] prev 直采：uPrev 已由 main 直接绑到上一对渲染帧的池纹理（保活到本对 present
++  // 完成）→ 不再拷贝整幅 1920x1080 到 prev_image_（省 8MB 读 + 8MB 写 / 对）。
++  if (prev_direct_active_) return;
+   VkImageCopy region{};
+   region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+--- a/src/vk_renderer.h
++++ b/src/vk_renderer.h
+@@ -56,4 +56,8 @@
+   // 零拷贝：把槽 slot 的 "当前帧" 绑定到第 tex 张抓屏纹理（更新描述符 uCur）
+   void SetSlotTexture(uint32_t slot, uint32_t tex);
++  // [opt-gpuwork] prev 直采：把槽 slot 的 uPrev（binding 0）直接绑到上一对渲染帧的 WGC 池纹理，
++  //   之后 RecordPrevCopy 跳过全屏 prev 拷贝（main 负责保活该纹理到本对 present 完成）。
++  //   不调用则保持旧行为（prev_image_ 全屏拷贝）。
++  void SetSlotPrevTexture(uint32_t slot, uint32_t tex);
+   // frames = 本次采集要呈现的帧数（1=只出真实帧，2..kMaxPresentFrames=补帧倍率；
+   //          低帧自适应分数节拍可到 8：源 20fps→6、15fps→8）
+@@ -116,5 +120,5 @@
+   void set_t_mode(int m) { t_mode_ = m; }
+   // 开关切换后清掉历史帧，避免用很久以前的 prev 做插值
+-  void ResetHistory() { have_prev_ = false; }
++  void ResetHistory() { have_prev_ = false; prev_direct_active_ = false; }
+   // 动态 t：合成帧时间位置 = synth_t_base + 显示节拍相对源帧间隔的相位
+   void set_timing(float src_interval_ms, float display_interval_ms) {
+@@ -313,4 +317,6 @@
+   int capture_count_ = kSlots;
+   std::array<uint32_t, kSlots> slot_tex_{};
++  std::array<uint32_t, kSlots> slot_prev_tex_{};
++  bool prev_direct_active_ = false;  // [opt-gpuwork] true=uPrev 直采上一对池纹理（跳过 prevcopy）
+   bool have_prev_ = false;
+   float synth_t_base_ = 0.0f;

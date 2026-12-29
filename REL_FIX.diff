@@ -1,0 +1,98 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -2371,21 +2371,45 @@
+         prev_hold_tex = (int)frame_tex[r];
+       }
+       if (capture.zero_copy()) {
+-    if (rel_n >= 8) {  // 满了：强制回收最老的（正常不会走到；GPU 饱和时 rel 可涨到 8）
+-          // [opt-gpuwork] 不能回收还在被下一对 uPrev 引用的 pin → 从第一条非 pin 开始。
+-          int k = 0;
+-          if (prev_direct_on) {
+-            while (k < rel_n && (int)rel_tex[k] == prev_hold_tex) ++k;
+-            if (k >= rel_n) k = 0;
++        if (rel_n >= 8) {  // 满了（正常不会走到；GPU 饱和时 rel 可涨到 8）
++          // [rel-fix] 不能回收还在被下一对 uPrev 引用的 pin；先找**已经能立即 retire** 的非 pin 条目：
++          //   TryRetirePresent 真·非阻塞（present fence 已完成 / 无在用 present）。
++          //   旧逻辑无条件 WaitFence+`while(!TryRetirePresent) Sleep(0)`：rel 一满就每对白等 ~20ms
++          //   （loop other 900–1500ms/2s → 30–45fps 正反馈）。只有**全部在途**才退回阻塞兜底。
++          int k = -1;
++          for (int i = 0; i < rel_n; ++i) {
++            if (prev_direct_on && (int)rel_tex[i] == prev_hold_tex) continue;  // pin 不能动
++            if (renderer.TryRetirePresent(rel_slot[i])) {
++              k = i;
++              break;
++            }
+           }
+-          renderer.WaitFence(rel_slot[k]);
+-          while (!renderer.TryRetirePresent(rel_slot[k])) Sleep(0);
++          double wait_ms = 0.0;
++          if (k < 0) {  // 所有条目都还在途 → 退回旧阻塞兜底（极罕见）
++            k = 0;
++            if (prev_direct_on) {
++              while (k < rel_n && (int)rel_tex[k] == prev_hold_tex) ++k;
++              if (k >= rel_n) k = 0;
++            }
++            const double tw0 = NowSeconds();
++            renderer.WaitFence(rel_slot[k]);
++            while (!renderer.TryRetirePresent(rel_slot[k])) Sleep(0);
++            wait_ms = (NowSeconds() - tw0) * 1000.0;
++          }
++          renderer.TryWaitFence(rel_slot[k]);
+           capture.ReleaseTexture((int)rel_tex[k]);
+           for (int i = k + 1; i < rel_n; ++i) {
+             rel_tex[i - 1] = rel_tex[i];
+             rel_slot[i - 1] = rel_slot[i];
+           }
+           --rel_n;
++          static double lastRelWarn = 0.0;
++          const double trw = NowSeconds();
++          if (trw - lastRelWarn > 2.0) {
++            lastRelWarn = trw;
++            Logf("[rel] rel_n=8 强制回收 entry=%d 等待 %.1f ms（%s）", k, wait_ms,
++                 wait_ms > 0.0 ? "阻塞兜底" : "非阻塞");
++          }
+         }
+         rel_tex[rel_n] = frame_tex[r];
+         rel_slot[rel_n] = r;
+--- a/src/wgc_capture.cpp
++++ b/src/wgc_capture.cpp
+@@ -110,7 +110,7 @@
+ constexpr INT32 kB8G8R8A8UIntNormalized = 87;
+ 
+ // [opt-p0] 有界 drain 上限：每次 GrabTexture 最多再取多少张「更新帧」（0 = 关闭 drain）。
+-// 固定 12：WGC 帧池只有 10 缓冲 → 一次能取空，同时循环有界（不是无上限的 while）。
++// 固定 12：= 帧池缓冲数（kMaxTex=12，[rel-fix] 10→12）→ 一次能取空，同时循环有界（不是无上限的 while）。
+ // 环境变量：XMX_WGC_DRAIN=0 关闭（A/B 对照，按值解析）。
+ int DrainMaxExtra() {
+   static const int v = EnvFlag("XMX_WGC_DRAIN", true) ? 12 : 0;
+@@ -642,7 +642,7 @@
+   // [opt-p0] 有界 drain：WGC 帧池是 FIFO（TryGetNextFrame 拿队首＝最老的一帧）。
+   // 我们零拷贝持有 4–5 张池纹理时池里可能积压 3–5 张 → 拿老帧会白背 50–120ms 排队延迟。
+   // 拿到第一张后若池里还有更新帧，就 CloseCaptureFrame 把旧帧还池、只留最新一张。
+-// 单次 Grab 最多丢 DrainMaxExtra() 帧（固定 12 ≥ 池 10 缓冲 → 一次取空）；无积压时
++// 单次 Grab 最多丢 DrainMaxExtra() 帧（固定 12 ≥ 池 12 缓冲 → 一次取空）；无积压时
+   // 只多一次返回空的 TryGetNextFrame，不丢帧。XMX_WGC_DRAIN=0 可关闭做 A/B 对照。
+   const int max_extra = DrainMaxExtra();
+   int dropped = 0;
+--- a/src/wgc_capture.h
++++ b/src/wgc_capture.h
+@@ -52,7 +52,7 @@
+   uint64_t drain_polls() const { return drain_polls_; }              // 额外 TryGetNextFrame 次数
+   uint32_t drain_max_dropped() const { return drain_max_dropped_; }  // 单次 Grab 最多丢几帧
+   uint64_t drain_capped() const { return drain_capped_; }            // 达到单次上限的次数
+-  // [toggle-fix] 当前仍被我们持有的 WGC 帧数（帧池 10 张；耗尽 → 永远 Grab 不到帧）
++  // [toggle-fix] 当前仍被我们持有的 WGC 帧数（帧池 12 张；耗尽 → 永远 Grab 不到帧）
+   int held_count() const {
+     int c = 0;
+     for (int i = 0; i < kMaxTex; ++i)
+--- a/src/capture.h
++++ b/src/capture.h
+@@ -54,7 +54,7 @@
+   uint64_t drain_capped() const { return wgc_.drain_capped(); }
+   // [resize] WGC 抓到的帧尺寸与 capture.width()/height() 不一致 → main 触发重建
+   bool size_changed() const { return wgc_mode_ && wgc_.size_changed(); }
+-  // [toggle-fix] WGC 帧池当前被持有的帧数（0..10；耗尽=拿不到帧）
++  // [toggle-fix] WGC 帧池当前被持有的帧数（0..12；耗尽=拿不到帧）
+   int held_count() const { return wgc_mode_ ? wgc_.held_count() : 0; }
+   // DXGI 上报的「自上次采集以来累积了多少源帧」
+   uint32_t last_accumulated_frames() const { return last_accumulated_; }

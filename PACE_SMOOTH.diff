@@ -1,0 +1,330 @@
+--- a/src/lowfps_cadence.h
++++ b/src/lowfps_cadence.h
+@@ -15,6 +15,17 @@
+ //   高刷新源（dt/D < 1.5，即源 > ~80fps）仍用旧四舍五入规则（可 1x 直通，不硬补成 2x）。
+ //   丢帧/跨度大（本对 dt=33ms 而非 16.7ms）→ 自动多补（n=4）把空掉的显示槽填上。
+ //
++// [pace-smooth 2026-12-19] 48–60fps 也纳入分数节拍（目标 120Hz）：
++//   旧 task-51 为防「60fps 边缘 Bresenham 偶发 3 帧 → 输出 122>120 → FIFO 阻塞/退避」，
++//   把 ratio<2.5（>~48fps）全固定成四舍五入 2x。副作用：源 55fps → out 110（屏 120）→
++//   每对占不满显示槽 → 空槽/节奏不匀（用户反馈「偶尔一两帧卡手」）。
++//   现在：ratio∈[1.97,2.5) 且「源 EMA ≥ fixed2_min_fps (默认 59.5)」→ 仍固定 2x（60fps 安全区，
++//   逐项不变）；源 EMA < 59.5 的 48–59.5fps → 走 Bresenham 2/3 交替（带 0.98 headroom，目标 117.6）。
++//   注意 60fps + headroom 的 ratio=1.96 < 1.97 → 仍走旧四舍五入 → 2 帧，不会退化。
++//   ratio<1.97（高刷源 >~61fps，1x 直通等）与 ratio≥2.5 的旧路径不变。
++//   src_ema_fps 默认 1e9 = 「源高置信 60 区」→ 保持旧行为（直接调用 Step 的 selftest 逐项不变；
++//   governor 会传真实源 EMA）。
++//
+ // t 序列对齐显示槽：t_i = i * D / dt（i=1..n-1），真实帧 t=1。
+ //   （Renderer::RecordPresentCommands 的 t = t_base + (i+1)*t_step；低帧自适应路径
+ //     main 设 t_base=0 且 set_timing(dt, D) → t_step = D/dt。若被 max_frames 截顶
+@@ -31,6 +42,8 @@
+ 
+ struct LowfpsCadence {
+   static constexpr uint32_t kMinFrames = 2;  // 低帧段最少 2x（60fps→2 与旧行为一致）
++  static constexpr double kFixed2MinRatio = 1.97;  // 固定 2x 安全区下界（60fps×0.98=1.96 不在内）
++  static constexpr double kFixed2MinEmaFps = 59.5; // 固定 2x 安全区的源 EMA 门（默认）
+   double acc = 0.0;                          // Bresenham 余数，始终 [0,1)
+   uint32_t last_frames = 0;                  // 上一次 Step 的 n（clamp 后）
+   uint32_t last_raw_frames = 0;              // 上一次 floor(acc)（clamp 前；日志/验证用）
+@@ -51,8 +64,13 @@
+ 
+   // dt_ms: 本对实际源间隔（WGC SystemRelativeTime 差；无效时用源间隔 EMA 兜底）
+   // D_ms:  显示间隔 = 1000 / display_hz
++  // src_ema_fps: 「真源到达率」EMA（fps）。< fixed2_min_fps 时 48–59.5fps 走 Bresenham；
++  //   ≥ 该值且 ratio≥1.97 → 固定 2x 安全区。默认 1e9 = 旧行为（不做 48–60 分数扩展）。
++  // fixed2_min_fps: 固定 2x 安全区的源 EMA 门（0 = 关闭该门 → 近 2x 区一律固定，旧行为）。
+   // 返回：本对要呈现的帧数 n（n-1 张合成 + 1 张真实帧）。
+-  uint32_t Step(double dt_ms, double D_ms, uint32_t max_frames) {
++  uint32_t Step(double dt_ms, double D_ms, uint32_t max_frames,
++                double src_ema_fps = 1.0e9,
++                double fixed2_min_fps = kFixed2MinEmaFps) {
+     last_dt_ms = dt_ms;
+     if (!(dt_ms > 0.0) || !(D_ms > 0.0) || max_frames < kMinFrames) {
+       last_frames = kMinFrames;
+@@ -65,13 +83,17 @@
+     const double ratio = dt_ms / D_ms;
+     last_ratio = ratio;
+     last_capped = false;
+-    if (ratio < 2.5) {
+-      // [lowfps-fix / task-51] 近 2x 区（真源 > ~48fps）固定用旧四舍五入：60fps→2、55→2、50→2、48→2。
+-      //   不再用 Bresenham 在 59–60fps 边缘偶尔凑出 3 帧：3 帧/对 @60fps = 一次 present 3 张 +
+-      //   输出 122fps > 120Hz → FIFO 阻塞 → 反而触发压力退避（实测 p2：756 对里 27 对 3 帧，
+-      //   out 111 / lat 67 / presblk 6.5 vs 旧 2x: out 117 / lat 50 / presblk 1.5）。
+-      //   高刷新源（>~80fps，ratio<1.5）也在这条：可 1x 直通（旧行为）。
+-      //   dt 已经过 headroom（0.98）缩放：60fps→1.96→2；50fps→2.35→2；48fps→2.45→2。
++    // [pace-smooth] 近 2x 区只在「源 EMA ≥ 门」时固定 2x；源 EMA 低（48–59.5fps）→ 落到 Bresenham。
++    const bool fixed2_zone =
++        ratio >= kFixed2MinRatio && ratio < 2.5 && src_ema_fps >= fixed2_min_fps;
++    if (ratio < kFixed2MinRatio || fixed2_zone) {
++      // [lowfps-fix / task-51] 固定四舍五入路径。task-51 当年把整段 ratio<2.5（>~48fps）都放
++      //   这里，为避免 59–60fps 边缘 Bresenham 偶发 3 帧（3 帧/对 @60fps → 输出 122fps > 120Hz
++      //   → FIFO 阻塞 → 压力退避）。[pace-smooth] 现在只有两条还在走它：
++      //   * ratio < 1.97：高刷源（>~61fps，含 >80fps 的 1x 直通旧规则）——未改；
++      //   * ratio∈[1.97,2.5) 且源 EMA ≥ fixed2_min_fps(59.5)：60fps 安全区（60fps×0.98=1.96 还
++      //     在区外，会落到下面的 Bresenham；但 1.96<2 → raw=1 → clamp 2 → 仍恒 2，逐项不变）。
++      //   48–59.5fps（源 EMA 低）不再固定 2x，而是落到下面 Bresenham 2/3 交替填满显示槽。
+       last_hi_fps = true;
+       uint32_t n = static_cast<uint32_t>(std::floor(ratio + 0.5));
+       const uint32_t lim = std::max(1u, std::min(max_frames, 4u));
+--- a/src/lowfps_governor.h
++++ b/src/lowfps_governor.h
+@@ -80,14 +80,18 @@
+   // [lowfps-fix] cadence 目标留 2% 余量：ratio_eff = T/D × 0.98 → 目标 ≈117.6fps 而不是 120.x
+   //   （超 120 会把 FIFO 队列顶满 → present 阻塞）。60fps：1.96 → 走 <2.5 的固定 2x 分支。
+   double cadence_headroom = 0.98;
+-  // [lowfps-fix] 分数节拍「滞回进入」：只有真源持续低（<46fps 0.8s）才切 Bresenham 分数节拍；
+-  //   否则用固定整数倍（60→2、50→2、40→3…，floor 不超 120）。真源回到 ≥50fps 持续 2s → 退回固定。
+-  //   目的：60fps 附近源抖动（偶发 45–48fps 帧）不再偶发 3 帧 → 实测 ab 段 3 帧 1–1.5% 引发阻塞/退避。
++  // [lowfps-fix] 分数节拍「滞回进入」：真源持续低才切 Bresenham 分数节拍（0.8s 迟滞）。
++  //   [pace-smooth 2026-12-19] 门槛 46→59.5：48–59.5fps 也走分数节拍（2/3 交替填满 120Hz 显示槽），
++  //   否则源 55fps 固定 2x → out 110 → 空槽/节奏不匀（用户反馈「偶尔一两帧卡手」）。
++  //   退出 ≥ 60.0 持续 2s 才回固定整数倍（迟滞 0.5fps；60fps 区帧数在两条路径下都是 2）。
++  //   frac_fixed2_min_fps 是 Step 内的「固定 2x 安全区」EMA 门（≥此值且 ratio≥1.97 → 固定 2x），
++  //   默认 = frac_enter_fps；0 = 关闭近 2x 分数扩展（旧行为）。XMX_PACE_FRAC_MIN_FPS 可覆盖。
+   bool frac_hysteresis = true;
+-  double frac_enter_fps = 46.0;
++  double frac_enter_fps = 59.5;
+   double frac_enter_hold_s = 0.8;
+-  double frac_exit_fps = 50.0;
++  double frac_exit_fps = 60.0;
+   double frac_exit_hold_s = 2.0;
++  double frac_fixed2_min_fps = 59.5;
+   // pair 级（只在本对 frames>=3 时评估；60fps frames=2 永不触发）
+   double bo_pair_presblk_ms = 40.0;
+   double bo_pair_wall_ms = 70.0;
+@@ -262,8 +266,11 @@
+     UpdateFracMode(now, src_fps);
+     uint32_t n;
+     if (frac_on) {
+-      // 真源持续 <46fps：Bresenham 分数节拍（2/3、3/4、4…）填满显示槽（留 2% 余量）
+-      n = cad.Step(dt_true_ms * cfg.cadence_headroom, disp_ms, cap);
++      // 真源持续低：Bresenham 分数节拍（2/3、3/4、4…）填满显示槽（留 2% 余量）。
++      // [pace-smooth] 传 src_fps：源 EMA 仍 ≥ 59.5 且 ratio≥1.97 → Step 内固定 2x 安全区
++      //   （60fps 不退化）；源 EMA 低 → 48–59.5fps 也走 Bresenham（2/3 交替，out→117.6）。
++      n = cad.Step(dt_true_ms * cfg.cadence_headroom, disp_ms, cap, src_fps,
++                   cfg.frac_fixed2_min_fps);
+     } else {
+       // 固定整数倍（近 2x 区 / 抖动期）：n = clamp(floor(T/D), 2, cap) —— 不超 120、不加帧；
+       //   高刷新源（ratio<2）仍走旧四舍五入（可 1x）。用整数 dt 喂 Step 保持 capped/t 语义一致。
+--- a/src/vk_renderer.h
++++ b/src/vk_renderer.h
+@@ -104,6 +104,7 @@
+     uint32_t hist[5] = {};  // 间隔直方图：<4 / 4–10 / 10–20 / 20–40 / >40 ms
+     double avg_ms = 0.0, p50_ms = 0.0, p90_ms = 0.0, max_ms = 0.0;
+     uint32_t over12 = 0;    // 间隔 >12ms 的次数
++    uint32_t over20 = 0;    // [pace-smooth] 间隔 >20ms 的次数（~2.4×D 的空洞；直方图 20-40+>40 合计）
+     uint32_t blk_n = 0;     // 主线程 vkQueuePresentKHR 调用次数（阻塞样本数；worker 开=0）
+     double blk_avg_ms = 0.0, blk_max_ms = 0.0;
+     // [present-worker] worker 线程 vkQueuePresentKHR 的调用阻塞（只占 worker 墙钟）
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -2139,6 +2139,7 @@
+       else if (v < 40.0) ++out->hist[3];
+       else ++out->hist[4];
+       if (v > 12.0) ++out->over12;
++      if (v > 20.0) ++out->over20;  // [pace-smooth] 空洞占比（20-40 + >40 桶）
+     }
+     std::vector<double> sorted = pace_intervals_ms_;
+     std::sort(sorted.begin(), sorted.end());
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -787,6 +787,54 @@
+     check(a90 == 1.0, "90fps high-refresh rule -> 1x passthrough (old rounding)");
+   }
+ 
++  // ---- [pace-smooth 2026-12-19] 48–60fps 分数节拍（传源 EMA）；60fps 安全区仍 2 ----
++  {
++    // 源 EMA 55、dt 含 0.98 headroom（17.82×0.98=17.46ms → ratio 2.095）→ 2/3 交替，avg≈2.138
++    {
++      LowfpsCadence c;
++      uint32_t sum = 0, h3 = 0, bad = 0;
++      c.Reset();
++      for (int i = 0; i < 600; ++i) {
++        const uint32_t n = c.Step((1000.0 / 55.0) * 0.98, D, kMaxF, 55.0, 59.5);
++        sum += n;
++        if (n == 3) ++h3;
++        if (n < 2 || n > 4) ++bad;
++      }
++      const double avg = sum / 600.0;
++      check(h3 > 0 && std::fabs(avg - 2.138) <= 0.03, "48–60: src EMA 55 → 2/3 Bresenham avg ~2.138");
++      check(bad == 0, "48–60: src EMA 55 frames stay in 2..4");
++      fprintf(f, "[frac48-60] srcEMA 55 x600 → avg=%.4f out=%.1f fps, 3x=%u\n", avg, 55.0 * avg, h3);
++    }
++    // 50 → avg 2.352；48 → avg 2.450（0.98 headroom，目标 117.6fps）
++    const double f48[] = {50.0, 48.0};
++    for (double fps : f48) {
++      LowfpsCadence c;
++      uint32_t sum = 0;
++      for (int i = 0; i < 600; ++i) sum += c.Step((1000.0 / fps) * 0.98, D, kMaxF, fps, 59.5);
++      const double avg = sum / 600.0;
++      const double expect = (1000.0 / fps) * 0.98 / D;
++      check(std::fabs(avg - expect) <= 0.03, "48–60: avg frames must equal ratio with 0.98 headroom");
++      fprintf(f, "[frac48-60] srcEMA %4.1f x600 → avg=%.4f out=%.1f fps (expect %.3f)\n", fps, avg,
++              fps * avg, expect);
++    }
++    // 60fps 安全区：源 EMA 60 → ratio 1.96 (<1.97) → 旧四舍五入 → 恒 2；显式 ratio≥1.97 也固定 2
++    {
++      LowfpsCadence c;
++      int bad = 0;
++      for (int i = 0; i < 600; ++i) {
++        if (c.Step((1000.0 / 60.0) * 0.98, D, kMaxF, 60.0, 59.5) != 2) ++bad;
++      }
++      check(bad == 0, "48–60: 60fps with headroom must stay exactly 2 frames/pair");
++      LowfpsCadence c2;
++      int bad2 = 0;
++      for (int i = 0; i < 600; ++i) {
++        if (c2.Step(17.2, D, kMaxF, 60.0, 59.5) != 2) ++bad2;  // ratio 2.064, EMA 60 → fixed2 zone
++      }
++      check(bad2 == 0, "48–60: ratio≥1.97 + EMA≥59.5 must use fixed-2 safety zone");
++      fprintf(f, "[frac48-60] 60fps*0.98 x600 bad=%d | ratio 2.064+EMA60 x600 bad=%d\n", bad, bad2);
++    }
++  }
++
+   // ---- 抖动 / drain 跨度：60fps 抖动仍全 2；丢一帧（dt=2T）自动补到 4 ----
+   {
+     LowfpsCadence c;
+@@ -945,11 +993,11 @@
+             why, g.backoff_level);
+   }
+ 
+-  // B) 近 2x 区（真源 ≥ ~48fps）固定 2x（不再 Bresenham 偶尔 3 帧）；中低帧真源 → 分档 cap + 平均倍率
++  // B) [pace-smooth 2026-12-19] 48–60fps 分数节拍 + 高置信 60fps 安全区；中低帧真源 → 分档 cap
+   {
+-    // 近 2x 区：60/59.5/59/58.5/55/50/48 → 全 2（旧 v9 行为；60fps 逐项不变的关键）
+-    const double near2x[] = {60.0, 59.5, 59.0, 58.5, 55.0, 50.0, 48.0};
+-    for (double fps : near2x) {
++    // 60/59.5fps：源 EMA ≥ 门槛 → 固定 2x 安全区（150 对全 2，frac 不进入；60fps 不退化）
++    const double fixed2[] = {60.0, 59.5};
++    for (double fps : fixed2) {
+       LowfpsGovernor g;
+       g.UpdateGuard(0.0, fps);
+       int bad = 0;
+@@ -959,8 +1007,60 @@
+         if (d.frames != 2) ++bad;
+         t += 1000.0 / fps / 1000.0;
+       }
+-      check(bad == 0, "B: near-2x source must be fixed 2 frames (no Bresenham 3-frame spikes)");
+-      fprintf(f, "[B2x] src=%5.1f → 150 pairs all 2x: %s (bad=%d)\n", fps, bad == 0 ? "OK" : "FAIL", bad);
++      check(bad == 0, "B: 59.5–60fps (EMA fixed2 zone) must be fixed 2 frames");
++      fprintf(f, "[B60] src=%5.1f → 150 pairs all 2x: %s (bad=%d frac_on=%d)\n", fps,
++              bad == 0 ? "OK" : "FAIL", bad, (int)g.frac_on);
++    }
++    // 48–59fps：0.8s 滞回后 Bresenham → 2/3 交替，avg ≈ max(2, (1000/fps)*0.98/D)（117.6 目标）
++    const double fr[] = {59.0, 58.5, 55.0, 50.0, 48.0};
++    for (double fps : fr) {
++      LowfpsGovernor g;
++      g.UpdateGuard(0.0, fps);
++      double t = 0.0, sum = 0.0;
++      int n = 0, badr = 0, threes = 0;
++      uint32_t mx = 0;
++      for (int i = 0; i < 240; ++i) {
++        const LowfpsDecision d = g.Decide(t, 1000.0 / fps, fps, D);
++        if (i >= 60) {
++          sum += d.frames; ++n;
++          if (d.frames > mx) mx = d.frames;
++          if (d.frames == 3) ++threes;
++          if (d.frames < 2 || d.frames > 4) ++badr;
++        }
++        t += 1000.0 / fps / 1000.0;
++      }
++      const double avg = sum / n;
++      const double expect = std::min(4.0, std::max(2.0, (1000.0 / fps) * 0.98 / D));
++      check(std::fabs(avg - expect) <= 0.02,
++            "B: 48–59.5fps avg must fill 120Hz slots with 0.98 headroom");
++      check(g.frac_on, "B: 48–59.5fps must enter frac mode after 0.8s hold");
++      check(badr == 0 && mx <= 4, "B: 48–59.5fps frames must stay in 2..4");
++      if (fps <= 58.0) check(threes > 0, "B: 48–58fps must produce 3-frame pairs (2/3)");
++      fprintf(f, "[B48-60] src=%5.1f → avg=%.3f (expect %.3f) out=%.1f fps | max=%u 3x=%d frac_on=%d\n",
++              fps, avg, expect, fps * avg, mx, threes, (int)g.frac_on);
++    }
++    // 60fps + 0.98 headroom 的 ratio=1.96 < 1.97（near-2x 区外）→ 仍恒 2（不因 3 帧退化）
++    {
++      LowfpsCadence c;
++      int bad = 0;
++      for (int i = 0; i < 300; ++i) {
++        const uint32_t n = c.Step((1000.0 / 60.0) * 0.98, D, Renderer::kMaxPresentFrames, 60.0, 59.5);
++        if (n != 2) ++bad;
++      }
++      check(bad == 0, "B: 60fps with 0.98 headroom must stay 2 frames/pair");
++      fprintf(f, "[B60h] 60fps*0.98 x300: bad(non-2)=%d\n", bad);
++    }
++    // 源 EMA 56（headroom 后 55 左右）→ Bresenham 2/3 交替（平均 2.14 → out 117.6）
++    {
++      LowfpsCadence c;
++      uint32_t sum = 0, h3 = 0;
++      for (int i = 0; i < 300; ++i) {
++        const uint32_t n = c.Step(17.6, D, Renderer::kMaxPresentFrames, 56.0, 59.5);
++        sum += n;
++        if (n == 3) ++h3;
++      }
++      check(h3 > 0 && sum > 600 && sum < 660, "B: 56fps EMA must produce 2/3 fractional cadence");
++      fprintf(f, "[Bfrac] 56fps EMA x300: avg=%.3f, 3x=%u (2/3 alternation)\n", sum / 300.0, h3);
+     }
+     struct BCase { double fps; double lo, hi; uint32_t maxf; const char* note; };
+     // headroom 0.98：avg ≈ (T/D)×0.98 → 目标 ~117.6fps
+@@ -1525,6 +1625,33 @@
+     gov.cfg.guard_hold_s = kGuardHoldSec;
+     gov.cfg.backoff_enabled = pacing.lowfps_auto && pacing.lowfps_backoff;
+     gov.cfg.backoff_hold_s = 2.5;
++    // [pace-smooth 2026-12-19] 48–60fps 纳入分数节拍（目标 120Hz）。默认 enter<59.5 / exit>=60.0 /
++    //   fixed2 安全区 EMA 门 59.5。XMX_PACE_FRAC_MIN_FPS=N（1..60）设门槛做 A/B；=0 还原 v10.9
++    //   旧行为（enter 46 / exit 50 / 近 2x 区一律固定 2x）。--lowfps-selftest 可用 g.cfg 直接测。
++    {
++      const double pf = EnvDouble("XMX_PACE_FRAC_MIN_FPS", 59.5);
++      if (pf <= 0.0) {
++        gov.cfg.frac_enter_fps = 46.0;
++        gov.cfg.frac_exit_fps = 50.0;
++        gov.cfg.frac_fixed2_min_fps = 0.0;  // 0 → 近 2x 区一律固定 2x（旧行为）
++      } else {
++        gov.cfg.frac_enter_fps = pf;
++        gov.cfg.frac_exit_fps = std::min(100.0, pf + 0.5);
++        gov.cfg.frac_fixed2_min_fps = pf;
++      }
++      Logf("[pacing] 近2x分数节拍: enter<%.1f fps / exit>=%.1f fps (hold %.1fs/%.1fs) | fixed2 EMA门=%.1f fps | XMX_PACE_FRAC_MIN_FPS=%s",
++           gov.cfg.frac_enter_fps, gov.cfg.frac_exit_fps, gov.cfg.frac_enter_hold_s,
++           gov.cfg.frac_exit_hold_s, gov.cfg.frac_fixed2_min_fps,
++           pf <= 0.0 ? "0(旧行为)" : (pf == 59.5 ? "默认59.5" : "自定义"));
++    }
++    // [pace-smooth] 目标余量 A/B：XMX_PACE_HEADROOM（默认 0.98 → 目标 117.6fps）。调低（如 0.94）
++    //   给 FIFO/queue_mu_ 更多松弛，看能否减少等锁/等图停顿时被 drain 掉的帧。
++    {
++      const double ph = EnvDouble("XMX_PACE_HEADROOM", gov.cfg.cadence_headroom);
++      gov.cfg.cadence_headroom = std::clamp(ph, 0.5, 1.0);
++      Logf("[pacing] 分数节拍 headroom=%.3f → 目标 %.1f fps @%dHz | XMX_PACE_HEADROOM 可调",
++           gov.cfg.cadence_headroom, gov.cfg.cadence_headroom * display_hz, display_hz);
++    }
+   }
+   if (g_bench) {
+     renderer.BenchIfnet(5);
+@@ -2681,15 +2808,15 @@
+           Renderer::PresentPaceStats ps;
+           if (renderer.take_present_pace(&ps)) {
+             if (verbose) {
+-              Logf("[pace] present 间隔 ms: <4:%u 4-10:%u 10-20:%u 20-40:%u >40:%u | avg %.2f / p50 %.2f / p90 %.2f / max %.2f | >12ms %u/%u | 调用阻塞[主线程] avg %.2f / max %.2f ms (n=%u) | worker阻塞 avg %.2f / max %.2f ms (n=%u) | 等锁 avg %.2f / max %.2f ms (n=%u) | 等图 avg %.2f / max %.2f ms (n=%u)",
++              Logf("[pace] present 间隔 ms: <4:%u 4-10:%u 10-20:%u 20-40:%u >40:%u | avg %.2f / p50 %.2f / p90 %.2f / max %.2f | >12ms %u/%u | >20ms %u/%u | 调用阻塞[主线程] avg %.2f / max %.2f ms (n=%u) | worker阻塞 avg %.2f / max %.2f ms (n=%u) | 等锁 avg %.2f / max %.2f ms (n=%u) | 等图 avg %.2f / max %.2f ms (n=%u)",
+                    ps.hist[0], ps.hist[1], ps.hist[2], ps.hist[3], ps.hist[4], ps.avg_ms, ps.p50_ms,
+-                   ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.blk_avg_ms, ps.blk_max_ms, ps.blk_n,
++                   ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.over20, ps.n, ps.blk_avg_ms, ps.blk_max_ms, ps.blk_n,
+                    ps.wblk_avg_ms, ps.wblk_max_ms, ps.wblk_n, ps.qwait_avg_ms, ps.qwait_max_ms,
+                    ps.qwait_n,
+                    ps.acq_avg_ms, ps.acq_max_ms, ps.acq_n);
+             } else {
+-              Logf("[pace] present 间隔 p50 %.2f / p90 %.2f / max %.2f ms | >12ms %u/%u | 阻塞[主线程] avg %.2f / max %.2f (n=%u) | worker阻塞 avg %.2f / max %.2f (n=%u) | 等锁 avg %.2f / max %.2f (n=%u) | 等图 avg %.2f / max %.2f | loop other %.0f ms",
+-                   ps.p50_ms, ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.blk_avg_ms,
++              Logf("[pace] present 间隔 p50 %.2f / p90 %.2f / max %.2f ms | >12ms %u/%u | >20ms %u/%u | 阻塞[主线程] avg %.2f / max %.2f (n=%u) | worker阻塞 avg %.2f / max %.2f (n=%u) | 等锁 avg %.2f / max %.2f (n=%u) | 等图 avg %.2f / max %.2f | loop other %.0f ms",
++                   ps.p50_ms, ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.over20, ps.n, ps.blk_avg_ms,
+                    ps.blk_max_ms, ps.blk_n, ps.wblk_avg_ms, ps.wblk_max_ms, ps.wblk_n,
+                    ps.qwait_avg_ms, ps.qwait_max_ms, ps.qwait_n, ps.acq_avg_ms, ps.acq_max_ms,
+                    loopOtherMs);
+@@ -2718,6 +2845,10 @@
+                  LowfpsBackoffReasonName(gov.backoff_reason), gov.BackoffLeft(now),
+                  lowfps_backoff_events, gov.guard_on ? "on" : "off", span_avg,
+                  (unsigned long long)winDropped);
++            Logf("[lowfps-frac] frac_on=%d enter<%.1f exit>=%.1f fixed2_min=%.1f | srcEMA %.1f | acc %.3f | 末对 ratio_eff %.4f frames=%u",
++                 gov.frac_on ? 1 : 0, gov.cfg.frac_enter_fps, gov.cfg.frac_exit_fps,
++                 gov.cfg.frac_fixed2_min_fps, capture.source_fps(), lowfps_cad.acc,
++                 lowfps_cad.last_ratio, lowfps_last_frames);
+           } else {
+             Logf("[lowfps] auto=1 本窗 %s | 平均 %.2fx → 输出 %.0f fps | 分数节拍 0/%u 对（--mult 1/3/4、guard/退避 1x 或 dt 不可信）| 源EMA %.1f | cap=%u 退避=%d(%s,剩%.1fs,累计%u) guard=%s | 真源span均 %.1f ms drop %llu",
+                  hb, avg_out_frames, out_fps, lowfps_win_n, capture.source_fps(), lowfps_last_cap,

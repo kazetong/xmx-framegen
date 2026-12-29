@@ -1,0 +1,33 @@
+#version 460
+// NPU 桥（输入侧）：把 uPrev/uCur 用与 ifnet_prep 完全相同的双线性采样下采样到 112×64 网格，
+// 以 raw RGB（不减 mean）写成 f32 NCHW 到 host-visible 的输入 buffer（binding 11）：
+//   inbuf[img*3*NP + c*NP + y*NW + x] = rgb[c]   (NP = NW*NH = 7168)
+// 布局与 NPU 模型输入 [1,3,64,112] f32 NCHW 一致；CPU 直接把它当 img0/img1 喂 OpenVINO。
+layout(local_size_x = 32, local_size_y = 1) in;
+
+layout(binding = 0) uniform sampler2D uPrev;   // 全分辨率（纹理坐标采样）
+layout(binding = 1) uniform sampler2D uCur;
+layout(binding = 11, std430) restrict writeonly buffer NpuIn { float inbuf[]; };
+
+layout(push_constant) uniform PC {
+  ivec4 a0;   // NW, NH, img0_off, img1_off（float 元素偏移；img1_off = 3*NW*NH）
+} pc;
+
+void main() {
+  const int NW = pc.a0.x;
+  const int NH = pc.a0.y;
+  const int npix = NW * NH;
+  const int idx = int(gl_GlobalInvocationID.x);
+  if (idx >= npix) return;
+  const vec2 uv = (vec2(idx % NW, idx / NW) + 0.5) / vec2(NW, NH);
+  const vec3 p = texture(uPrev, uv).rgb;
+  const vec3 c = texture(uCur, uv).rgb;
+  const int o0 = pc.a0.z;
+  const int o1 = pc.a0.w;
+  inbuf[o0 + 0 * npix + idx] = p.r;
+  inbuf[o0 + 1 * npix + idx] = p.g;
+  inbuf[o0 + 2 * npix + idx] = p.b;
+  inbuf[o1 + 0 * npix + idx] = c.r;
+  inbuf[o1 + 1 * npix + idx] = c.g;
+  inbuf[o1 + 2 * npix + idx] = c.b;
+}

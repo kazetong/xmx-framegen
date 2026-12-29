@@ -1,0 +1,267 @@
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -382,4 +382,15 @@
+   q.queueCount = 1;
+   q.pQueuePriorities = &prio;
++  // [present-queue] 第二个 queue 给 present worker（XMX_PRESENT_QUEUE=1，默认开）：
++  //   * 本机 graphics+compute family 0 的 queueCount=1 → 不能从同一 family 再拿一条；
++  //   * 退回用另一个「支持 surface present」的 family（本机 family 1 compute-only，queueCount=4）
++  //     的 queue 0。present 不要求 graphics 能力，只要求该 queue family 能 present 该 surface。
++  //   * XMX_PRESENT_QUEUE=0 或没有可用 family → queueCount 仍是 1（旧行为）。
++  float prio2 = 1.0f;
++  VkDeviceQueueCreateInfo q2{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++  q2.queueFamilyIndex = present_queue_on_ ? present_family_ : queue_family_;
++  q2.queueCount = 1;
++  q2.pQueuePriorities = &prio2;
++  VkDeviceQueueCreateInfo qcis[2] = {q, q2};
+ 
+   std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+@@ -402,6 +413,6 @@
+ 
+   VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+-  ci.queueCreateInfoCount = 1;
+-  ci.pQueueCreateInfos = &q;
++  ci.queueCreateInfoCount = present_queue_on_ ? 2 : 1;
++  ci.pQueueCreateInfos = qcis;
+   ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+   ci.ppEnabledExtensionNames = exts.data();
+@@ -414,4 +425,13 @@
+   }
+   vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
++  if (present_queue_on_) {
++    vkGetDeviceQueue(device_, present_family_, 0, &present_queue_);
++    Logf("[present-queue] 独立 present 队列启用: submit/acquire = family %u queue0；present = family %u queue0（worker 单线程）",
++         queue_family_, present_family_);
++  } else {
++    present_queue_ = VK_NULL_HANDLE;
++    Logf("[present-queue] 关闭/回退: 单队列 queue_（family %u queue0）承载 submit+present，queue_mu_ 串行",
++         queue_family_);
++  }
+   return true;
+ }
+@@ -419,9 +439,16 @@
+ // ---------------------------------------------------------------- surface / swapchain
+ 
+-bool Renderer::CreateSwapchain() {
++// [present-queue] 提前建 surface：选 present family 要 vkGetPhysicalDeviceSurfaceSupportKHR。
++bool Renderer::CreateSurface() {
++  if (surface_) return true;
+   VkWin32SurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+   sci.hinstance = GetModuleHandleW(nullptr);
+   sci.hwnd = hwnd_;
+   VK_CHECK(vkCreateWin32SurfaceKHR(instance_, &sci, nullptr, &surface_));
++  return true;
++}
++
++bool Renderer::CreateSwapchain() {
++  if (!CreateSurface()) return false;
+ 
+   VkBool32 supported = VK_FALSE;
+@@ -473,5 +500,14 @@
+   ci.imageArrayLayers = 1;
+   ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+-  ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  // [present-queue] 渲染在 graphics family、present 在另一 family → 必须 CONCURRENT 共享
++  // （EXCLUSIVE 下 present 队列的 family 必须拥有 swapchain image，需逐张 ownership 转移）。
++  uint32_t share_fams[2] = {queue_family_, present_queue_on_ ? present_family_ : queue_family_};
++  if (present_queue_on_) {
++    ci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
++    ci.queueFamilyIndexCount = 2;
++    ci.pQueueFamilyIndices = share_fams;
++  } else {
++    ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  }
+   ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+   ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+@@ -1518,4 +1554,7 @@
+   // 直接 present 路径（A/B 对照用）。每次 Init 重读，环境变量不变时各次重建一致。
+   present_worker_on_ = EnvFlag("XMX_PRESENT_WORKER", true);
++  // [present-queue] 独立 present 队列（默认开；XMX_PRESENT_QUEUE=0 回旧单队列）。
++  present_queue_on_ = false;
++  present_family_ = UINT32_MAX;
+   synth_t_base_ = cfg.synth_t;
+   capture_count_ = cfg.capture_count > 0 ? std::min(cfg.capture_count, (int)kSlots) : (int)kSlots;
+@@ -1548,4 +1587,45 @@
+     Logf("[vk] 没有 graphics+compute 队列族");
+     return false;
++  }
++
++  // [present-queue] 打印 queue family 全貌，并选一条支持 present 的非 graphics family 给 worker。
++  //   本机（Intel Arc 140V, 101.9261）：family0 graphics+compute queueCount=1 present=yes；
++  //   family1 compute-only queueCount=4 present=yes → 可取 family1 queue0 做独立 present 队列。
++  //   XMX_PRESENT_QUEUE=0 / worker 关 → 不建第二条（旧行为）。
++  const bool want_present_queue = EnvFlag("XMX_PRESENT_QUEUE", true) && present_worker_on_;
++  if (want_present_queue) CreateSurface();  // 失败也继续：下面没有 surface 会自然回退
++  for (uint32_t i = 0; i < qn; ++i) {
++    VkBool32 sup = VK_FALSE;
++    if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(physical_device_, i, surface_, &sup);
++    Logf("[present-queue] family %u: flags=0x%X queueCount=%u present=%s%s", i, qs[i].queueFlags,
++         qs[i].queueCount, !surface_ ? "?" : sup ? "yes" : "no",
++         i == queue_family_ ? " (selected graphics+compute)" : "");
++  }
++  if (want_present_queue && surface_) {
++    uint32_t cand = UINT32_MAX;
++    for (uint32_t i = 0; i < qn; ++i) {
++      if (i == queue_family_ || qs[i].queueCount == 0) continue;
++      VkBool32 sup = VK_FALSE;
++      vkGetPhysicalDeviceSurfaceSupportKHR(physical_device_, i, surface_, &sup);
++      if (!sup) continue;
++      // 优先 compute（能与 compute 管线/semaphore 打交道），否则任意支持 present 的 family。
++      if (cand == UINT32_MAX ||
++          ((qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qs[cand].queueFlags & VK_QUEUE_COMPUTE_BIT)))
++        cand = i;
++    }
++    if (cand != UINT32_MAX) {
++      present_family_ = cand;
++      present_queue_on_ = true;
++      Logf("[present-queue] 选中 family %u queue0 做独立 present 队列（queueCount=%u flags=0x%X）",
++           cand, qs[cand].queueCount, qs[cand].queueFlags);
++    } else {
++      Logf("[present-queue] 没有第二个支持 present 的 family → 回退旧单队列");
++    }
++  } else if (want_present_queue) {
++    Logf("[present-queue] CreateSurface 失败 → 回退旧单队列");
++  } else if (!present_worker_on_) {
++    Logf("[present-queue] worker 关闭 → 不开第二队列（单线程无争用，旧路径）");
++  } else {
++    Logf("[present-queue] XMX_PRESENT_QUEUE=0 → 旧单队列路径");
+   }
+ 
+@@ -2057,4 +2137,39 @@
+ bool Renderer::AcquireSwapImages(uint32_t slot, uint32_t frames, uint32_t* idx) {
+   const double ta0 = NowSeconds();
++  if (present_queue_on_) {
++    // [present-queue] 独立 present 队列后 queue_mu_ 只剩主线程；但 vkAcquireNextImageKHR 与
++    // worker 的 vkQueuePresentKHR 都要求 host 对 swapchain 外部同步（Vulkan 规范）→
++    // swapchain_mu_ 串行。整批 frames 张尽量在一次持锁里拿完（少被 worker present 挡住）。
++    // 用 timeout=0 轮询：拿不到就放锁 Sleep(1)，绝不能在持锁时阻塞等图（worker 拿不到锁 → 死锁）。
++    uint32_t i = 0;
++    double sw_wait_ms = 0.0;
++    while (i < frames) {
++      bool timed_out = false;
++      {
++        const double tw0 = NowSeconds();
++        std::lock_guard<std::mutex> sl(swapchain_mu_);
++        sw_wait_ms += (NowSeconds() - tw0) * 1000.0;
++        for (; i < frames; ++i) {
++          VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 0, sem_acquire_[slot][i],
++                                             VK_NULL_HANDLE, &idx[i]);
++          if (r == VK_TIMEOUT || r == VK_NOT_READY) {
++            timed_out = true;
++            break;
++          }
++          if (r != VK_SUCCESS) {
++            Logf("[vk] acquire 失败: %s", vk_result_name(r));
++            return false;
++          }
++        }
++      }
++      if (i < frames && timed_out) Sleep(1);
++    }
++    {
++      std::lock_guard<std::mutex> pl(pace_mu_);
++      pace_acq_ms_.push_back((NowSeconds() - ta0) * 1000.0);
++      pace_swwait_ms_.push_back(sw_wait_ms);
++    }
++    return true;
++  }
+   for (uint32_t i = 0; i < frames; ++i) {
+     VkResult r;
+@@ -2095,5 +2210,10 @@
+   const double t0 = NowSeconds();
+   VkResult pr;
+-  {
++  if (present_queue_on_) {
++    // [present-queue] worker 的 vkQueuePresentKHR 走独立 present 队列；只与 acquire 共用
++    // swapchain_mu_（host 外部同步），不再碰 queue_mu_ → 主线程 submit 不等 worker 的 FIFO 阻塞。
++    std::lock_guard<std::mutex> sl(swapchain_mu_);
++    pr = vkQueuePresentKHR(present_queue_, pi);
++  } else {
+     std::lock_guard<std::mutex> qlk(queue_mu_);  // host 对 queue_ 的外部同步
+     pr = vkQueuePresentKHR(queue_, pi);
+@@ -2180,8 +2300,19 @@
+     out->qwait_max_ms = wmax;
+   }
++  out->swwait_n = static_cast<uint32_t>(pace_swwait_ms_.size());
++  if (!pace_swwait_ms_.empty()) {
++    double wsum = 0.0, wmax = 0.0;
++    for (double v : pace_swwait_ms_) {
++      wsum += v;
++      if (v > wmax) wmax = v;
++    }
++    out->swwait_avg_ms = wsum / static_cast<double>(pace_swwait_ms_.size());
++    out->swwait_max_ms = wmax;
++  }
+   pace_intervals_ms_.clear();
+   pace_blk_ms_.clear();
+   pace_wblk_ms_.clear();
+   pace_qwait_ms_.clear();
++  pace_swwait_ms_.clear();
+   return out->acq_n > 0 || out->n > 0 || out->blk_n > 0 || out->wblk_n > 0 || out->qwait_n > 0;
+ }
+@@ -3401,4 +3532,5 @@
+   pace_wblk_ms_.clear();
+   pace_qwait_ms_.clear();
++  pace_swwait_ms_.clear();
+   acc_flow_ = acc_refine_ = acc_render_ = 0.0;
+   acc_frames_ = 0;
+@@ -3419,4 +3551,5 @@
+   if (device_ == VK_NULL_HANDLE) {
+     ifnet_npu_impl_.Shutdown();
++    if (surface_ && instance_) { vkDestroySurfaceKHR(instance_, surface_, nullptr); surface_ = VK_NULL_HANDLE; }
+     if (instance_ != VK_NULL_HANDLE) vkDestroyInstance(instance_, nullptr);
+     instance_ = VK_NULL_HANDLE;
+@@ -3562,4 +3695,5 @@
+   vkDestroyDevice(device_, nullptr);
+   device_ = VK_NULL_HANDLE;
++  present_queue_ = VK_NULL_HANDLE;
+   if (instance_ != VK_NULL_HANDLE) vkDestroyInstance(instance_, nullptr);
+   instance_ = VK_NULL_HANDLE;
+--- a/src/vk_renderer.h
++++ b/src/vk_renderer.h
+@@ -114,4 +114,8 @@
+     uint32_t qwait_n = 0;
+     double qwait_avg_ms = 0.0, qwait_max_ms = 0.0;
++    // [present-queue] 独立 present 队列后，主线程等 swapchain 锁的时间（vkAcquireNextImageKHR
++    // 与 worker 的 vkQueuePresentKHR 仍必须 host 外部同步）。queue_mu_ 此时只剩主线程。
++    uint32_t swwait_n = 0;
++    double swwait_avg_ms = 0.0, swwait_max_ms = 0.0;
+     // [opt-pacing] 每对 acquire 整段耗时（等 swapchain 图可用）：图数从 8 降到 4/5 时
+     // present 阻塞会转移到 acquire 上，必须能和 present 阻塞一起看。
+@@ -185,4 +189,5 @@
+   bool CreateInstance();
+   bool PickPhysicalDevice();
++  bool CreateSurface();  // [present-queue] 提前建 surface（选 present family 要查 surface support）
+   bool CreateDevice();
+   bool CreateSwapchain();
+@@ -248,4 +253,12 @@
+   VkDevice device_ = VK_NULL_HANDLE;
+   VkQueue queue_ = VK_NULL_HANDLE;
++  // [present-queue] 独立 present 队列（XMX_PRESENT_QUEUE，默认开）。present worker 的
++  // vkQueuePresentKHR 走 present_queue_（另一 queue family 的 queue）；queue_ 只给主线程
++  // submit → queue_mu_ 不再和 worker 的 FIFO 阻塞互斥。swapchain 的 host 外部同步改由
++  // swapchain_mu_ 守护（acquire ↔ present，Vulkan 规范仍然要求串行）。
++  VkQueue present_queue_ = VK_NULL_HANDLE;
++  uint32_t present_family_ = UINT32_MAX;
++  bool present_queue_on_ = false;
++  std::mutex swapchain_mu_;
+   uint32_t queue_family_ = 0;
+   VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+@@ -440,4 +453,5 @@
+   std::vector<double> pace_wblk_ms_;
+   std::vector<double> pace_qwait_ms_;
++  std::vector<double> pace_swwait_ms_;
+   // [npu-async] 每 2s 窗的分段累计（ms；take_npu_stats 读数后清零）
+   double na_acc_copy_ = 0.0, na_acc_start_ = 0.0, na_acc_presblk_ = 0.0;
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -2822,4 +2822,9 @@
+                    loopOtherMs);
+             }
++            if (ps.swwait_n > 0) {
++              Logf("[present-queue] 等交换链锁 avg %.2f / max %.2f ms (n=%u) | 等锁[queue_mu_] avg %.2f ms (n=%u) | 等图 %.2f ms",
++                   ps.swwait_avg_ms, ps.swwait_max_ms, ps.swwait_n, ps.qwait_avg_ms, ps.qwait_n,
++                   ps.acq_avg_ms);
++            }
+           }
+         }

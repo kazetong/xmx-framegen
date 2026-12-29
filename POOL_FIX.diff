@@ -1,0 +1,178 @@
+--- a/src/wgc_capture.cpp
++++ b/src/wgc_capture.cpp
+@@ -723,13 +723,48 @@
+     Logf("[wgc-zc] StartCapture 0x%08X", (unsigned)hr);
+     return false;
+   }
+ 
+-  // 发现帧池里的纹理并各取共享句柄（池 10 缓冲 → 最多 10 张，见 wgc_capture.h kMaxTex 约束）
++  // [pool-fix] 发现帧池里的纹理并各取共享句柄（池 kMaxTex=10 缓冲 → 必须全部 10 张，见 wgc_capture.h）。
++  //   旧代码固定 4s 到点就接受 tex_count_>=2：游戏窗口刚启动、前几秒只交付 4 帧时（log session 129701），
++  //   零拷贝带着 4 张的残缺池进流水线 → held=4/4 占满帧池 → 永远 Grab 不到帧 → 卡死。
++  //   现在：4s 窗口内不足 kMaxTex → 打日志继续等（总上限默认 12s，XMX_WGC_DISCOVER_MS 可调）；
++  //   到总上限仍不足 → 警告 + 返回 false（InitWgc 退回 WGC+拷贝模式），绝不带残缺帧池进零拷贝。
++  //   测试钩子（仅测试用；正常不设环境变量时无作用）：
++  //     XMX_WGC_TEST_LIMIT_TEX=N  发现上限 N 张（模拟永远凑不够；到点应回退 WGC+拷贝，不再死锁）
++  //     XMX_WGC_TEST_STALL_MS=ms  前 ms 内只交付 4 张（模拟窗口刚启动只出 4 帧，之后补齐 6 张）
+   const DWORD t0 = GetTickCount();
++  const int discoverMs = std::clamp(EnvInt("XMX_WGC_DISCOVER_MS", 12000), 500, 60000);
++  const int testLimitTex = EnvInt("XMX_WGC_TEST_LIMIT_TEX", 0);
++  const int testStallMs = std::max(0, EnvInt("XMX_WGC_TEST_STALL_MS", 0));
++  const DWORD firstPhaseMs = static_cast<DWORD>(std::min(4000, discoverMs));
++  bool extendedLogged = false;
++  bool stallLogged = false;
+   void* held[16] = {};
+   int held_n = 0;
+-  while (tex_count_ < kMaxTex && GetTickCount() - t0 < 4000 && held_n < 16) {
++  while (tex_count_ < kMaxTex && held_n < 16) {
++    const DWORD elapsed = GetTickCount() - t0;
++    if (elapsed >= static_cast<DWORD>(discoverMs)) break;
++    if (!extendedLogged && elapsed >= firstPhaseMs) {
++      extendedLogged = true;
++      Logf("[wgc-zc] 池纹理发现: %d 张 < 需要 %d → 继续等（已等 %u ms，总上限 %d ms，XMX_WGC_DISCOVER_MS）",
++           tex_count_, kMaxTex, static_cast<unsigned>(elapsed), discoverMs);
++    }
++    // 模拟「窗口刚启动：前 ms 内只交付 4 张」——这段不取帧，等窗口继续出帧后再把剩下的发现齐。
++    if (testStallMs > 0 && elapsed < static_cast<DWORD>(testStallMs) && tex_count_ >= 4) {
++      if (!stallLogged) {
++        stallLogged = true;
++        Logf("[wgc-zc] [test] STALL: 前 %d ms 只交付 4 张（当前 %d 张）→ 暂停取帧，之后继续发现",
++             testStallMs, tex_count_);
++      }
++      Sleep(5);
++      continue;
++    }
++    // 模拟「永远只有 N 张」：达到 N 张后不再取帧（取到也只能丢回 → 池会反复给同一张）。
++    if (testLimitTex > 0 && tex_count_ >= testLimitTex) {
++      Sleep(2);
++      continue;
++    }
+     IDirect3D11CaptureFrame* frame = nullptr;
+     hr = pool->TryGetNextFrame(&frame);
+     if (FAILED(hr) || !frame) {
+       Sleep(1);
+@@ -771,13 +806,16 @@
+   // 发现完再统一关掉这些帧，把缓冲还给帧池
+   for (int i = 0; i < held_n; ++i) {
+     CloseCaptureFrame(static_cast<IDirect3D11CaptureFrame*>(held[i]));
+   }
+-  Logf("[wgc-zc] 池纹理发现: %d 张, %ux%u (持有帧 %d)", tex_count_, width_, height_, held_n);
+-  if (tex_count_ < 2) {
+-    Logf("[wgc-zc] 纹理不足，放弃零拷贝");
+-    return false;
+-  }
++  const DWORD discoverElapsed = GetTickCount() - t0;
++  if (tex_count_ < kMaxTex) {
++    Logf("[wgc-zc] 警告: 池纹理发现不足 %d/%d 张（等了 %u ms，总上限 %d ms）→ 放弃零拷贝，回退 WGC+拷贝（不带着残缺帧池进零拷贝）",
++         tex_count_, kMaxTex, static_cast<unsigned>(discoverElapsed), discoverMs);
++    return false;
++  }
++  Logf("[wgc-zc] 池纹理发现: %d/%d 张, %ux%u (持有帧 %d, 耗时 %u ms)", tex_count_, kMaxTex,
++       width_, height_, held_n, static_cast<unsigned>(discoverElapsed));
+   zc_ = true;
+   // [cap-eff] 事件订阅放到纹理发现之后再装：发现循环里会先 TryGetNextFrame 占住帧；
+   // 之前放在 pool 创建后 → 紧接着的发现循环里 TryGetNextFrame 崩（pool 对象被回收？见 CAPTURE_EFF.md）。
+   InstallFrameEvent();
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1833,8 +1833,18 @@
+     }
+     std::sort(testToggleAts.begin(), testToggleAts.end());
+   }
+   size_t testToggleIdx = 0;
++  // [pool-fix] WGC 帧池耗尽自愈状态（见主循环 [!grabbed] 分支）：
++  //   连续 ≥1s 耗尽 → rebuild_for_resize（重新 InitWgc 发现纹理）；重建后仍耗尽按 1/2/4/8s 退避，
++  //   稳定 Grab 成功 10s 后归零。XMX_TEST_POOL_EXHAUST_AT=<秒> 为一次性假耗尽自测钩子。
++  double poolExhaustSince = 0.0;
++  double poolHealNextT = 0.0;
++  double poolHealLastT = 0.0;
++  double poolHealBackoff = 1.0;
++  int poolHealN = 0;
++  double testPoolExhaustAt = -1.0;
++  if (const char* e = std::getenv("XMX_TEST_POOL_EXHAUST_AT")) testPoolExhaustAt = std::atof(e);
+   auto rebuild_for_resize = [&](const char* why) -> bool {
+     const double tRebuildStart = NowSeconds();
+     lastResizeT = tRebuildStart;
+     RECT wr{};
+@@ -1953,8 +1963,9 @@
+     grab_gap_sum = grab_gap_max = grab_gap_min = 0.0;
+     grab_gap_n = 0;
+     lastDrainDropped = lastDrainEvents = 0;  // Capture::Shutdown / WgcCapture::Shutdown 已清零 drain 计数
+     lastResizeT = NowSeconds();  // 重建完成后才开始计 1.5s 限频窗（NPU 模式重建 ~5s）
++    poolExhaustSince = 0.0;  // [pool-fix] 重建后重新计「连续耗尽」时长
+     Logf("[resize] 重建完成: %ux%u（耗时 %.2f s）", capture.width(), capture.height(),
+          NowSeconds() - tRebuildStart);
+     return true;
+   };
+@@ -2953,18 +2964,8 @@
+   FillCaptureCfg(cfg, capture);
+         if (!renderer.Init(cfg)) break;
+         prev_hold_tex = -1;  // [opt-gpuwork] 新渲染器无 prev 绑定 → 回旧拷贝路径
+       } else {
+-        // [toggle-fix] 诊断：WGC 帧池被占满（10 张全 held）→ 永远 Grab 不到新帧。正常不应出现；出现即泄漏。
+-        if (capture.zero_copy() && capture.held_count() >= capture.texture_count()) {
+-          static double lastPoolWarn = 0.0;
+-          const double tw = NowSeconds();
+-          if (tw - lastPoolWarn > 2.0) {
+-            lastPoolWarn = tw;
+-            Logf("[grab] WGC 帧池耗尽 held=%d/%d → 没有可归还的帧（泄漏！）", capture.held_count(),
+-                 capture.texture_count());
+-          }
+-        }
+         const double tSl0 = NowSeconds();
+         // [cap-eff] 事件驱动 WGC：FrameArrived handler 只 SetEvent → 这里等 event + 窗口消息；
+         // 帧到即醒（不用等 Sleep(1) 的 1–1.5ms 定时器）。超时 wgc_wait_ms 仅作兜底（默认 1ms）。
+         // XMX_WGC_EVENT=0 → frame_event()==nullptr → 原 Sleep(1) 轮询不变。
+@@ -2978,8 +2979,52 @@
+         } else {
+           Sleep(1);
+         }
+         sumSleep1 += NowSeconds() - tSl0;
++      }
++    }
++    // [pool-fix] WGC 帧池耗尽自愈（每轮检查，抓没抓到都算）：held 满池（或测试假耗尽）连续 ≥1s
++    //   → rebuild_for_resize（Shutdown→InitWgc 重新发现纹理）；重建后仍耗尽按 1/2/4/8s 退避再试；
++    //   重建失败走 rebuild_due 的既有退避门。旧代码只在 !grabbed 里每 2s 打一行告警 → 永远卡死。
++    //   测试钩子 XMX_TEST_POOL_EXHAUST_AT=<秒>：到点后进入「假耗尽」（一次性；Grab 照常成功），
++    //   用来验证 1s→重建→恢复 这条链路。
++    if (capture.zero_copy()) {
++      const double tw = NowSeconds();
++      const bool realExhaust = capture.held_count() >= capture.texture_count();
++      const bool fakeExhaust = testPoolExhaustAt > 0.0 && tw - tRunStart >= testPoolExhaustAt;
++      if (realExhaust || fakeExhaust) {
++        if (poolExhaustSince <= 0.0) poolExhaustSince = tw;
++        static double lastPoolWarn = 0.0;
++        if (tw - lastPoolWarn > 2.0) {
++          lastPoolWarn = tw;
++          Logf("[grab] WGC 帧池耗尽 held=%d/%d（持续 %.2fs%s）→ 满 1s 触发重建自愈（已自愈 %d 次，退避 %.0fs）",
++               capture.held_count(), capture.texture_count(), tw - poolExhaustSince,
++               fakeExhaust ? "，XMX_TEST_POOL_EXHAUST_AT 模拟" : "", poolHealN, poolHealBackoff);
++        }
++        if (tw - poolExhaustSince >= 1.0 && tw >= poolHealNextT) {
++          if (fakeExhaust) testPoolExhaustAt = -1.0;  // 一次性假耗尽：重建一次后恢复正常
++          ++poolHealN;
++          poolHealLastT = tw;
++          Logf("[grab] WGC 帧池耗尽持续 %.2fs → rebuild_for_resize(\"WGC 帧池耗尽\")（第 %d 次自愈，退避 %.0fs）",
++               tw - poolExhaustSince, poolHealN, poolHealBackoff);
++          poolExhaustSince = 0.0;
++          const bool ok = rebuild_for_resize("WGC 帧池耗尽");
++          poolHealNextT = NowSeconds() + poolHealBackoff;
++          poolHealBackoff = std::min(8.0, poolHealBackoff * 2.0);
++          if (!ok) {
++            rebuild_due = true;
++            rebuild_fails = 0;
++            t_rebuild_retry = NowSeconds() + 0.5;
++          }
++          continue;
++        }
++      } else {
++        poolExhaustSince = 0.0;
++        if (poolHealN > 0 && tw - poolHealLastT > 10.0) {  // 稳定 10s → 退避归零
++          poolHealN = 0;
++          poolHealBackoff = 1.0;
++          poolHealNextT = 0.0;
++        }
+       }
+     }
+     ++loopCount;
+ 

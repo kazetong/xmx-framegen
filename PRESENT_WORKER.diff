@@ -1,0 +1,644 @@
+--- xmx-framegen/src/vk_renderer.h
++++ xmx-framegen-wpresent/src/vk_renderer.h
+@@ -9,6 +9,11 @@
+ #include <vulkan/vulkan_win32.h>
+ #include <dxgi1_2.h>
+ #include <array>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <thread>
+ #include <vector>
+ #include "ifnet_npu.h"
+ 
+@@ -99,8 +104,14 @@
+     uint32_t hist[5] = {};  // 间隔直方图：<4 / 4–10 / 10–20 / 20–40 / >40 ms
+     double avg_ms = 0.0, p50_ms = 0.0, p90_ms = 0.0, max_ms = 0.0;
+     uint32_t over12 = 0;    // 间隔 >12ms 的次数
+-    uint32_t blk_n = 0;     // vkQueuePresentKHR 调用次数（阻塞样本数）
++    uint32_t blk_n = 0;     // 主线程 vkQueuePresentKHR 调用次数（阻塞样本数；worker 开=0）
+     double blk_avg_ms = 0.0, blk_max_ms = 0.0;
++    // [present-worker] worker 线程 vkQueuePresentKHR 的调用阻塞（只占 worker 墙钟）
++    uint32_t wblk_n = 0;
++    double wblk_avg_ms = 0.0, wblk_max_ms = 0.0;
++    // [present-worker] 主线程等 queue_mu_ 的时间（submit/acquire 被 worker 的 present 挡住）
++    uint32_t qwait_n = 0;
++    double qwait_avg_ms = 0.0, qwait_max_ms = 0.0;
+     // [opt-pacing] 每对 acquire 整段耗时（等 swapchain 图可用）：图数从 8 降到 4/5 时
+     // present 阻塞会转移到 acquire 上，必须能和 present 阻塞一起看。
+     uint32_t acq_n = 0;
+@@ -192,9 +203,10 @@
+   // ---- 同步路径（GPU ifnet / 块匹配）与 async NPU 共用的步骤 ----
+   // 这些 helper 是原来两份逐字重复块的唯一实现；调用参数/顺序与原逻辑一致。
+   bool AcquireSwapImages(uint32_t slot, uint32_t frames, uint32_t* idx);
+-  bool PresentSwapImages(const uint32_t* idx, const VkSemaphore* signal_sems, uint32_t count);
++  bool PresentSwapImages(const uint32_t* idx, const VkSemaphore* signal_sems, uint32_t count,
++                         uint32_t slot);
+   // [pace] 包一层 vkQueuePresentKHR：记录提交 QPC 时刻（算间隔直方图）与调用阻塞时长
+-  VkResult QueuePresentRecorded(const VkPresentInfoKHR* pi);
++  VkResult QueuePresentRecorded(const VkPresentInfoKHR* pi, bool from_worker = false);
+   bool RecordPresentCommands(uint32_t slot, const uint32_t* idx, uint32_t frames,
+                              const PushConstants& pc, float t_base, float t_step);
+   void WaitPresentSlot(uint32_t slot);
+@@ -203,6 +215,23 @@
+   float FrameTimeStep(uint32_t frames) const;
+   float SynthTBase(uint32_t frames) const;
+   PushConstants BasePushConstants() const;
++
++  // ---- [present-worker] vkQueuePresentKHR 专用线程（XMX_PRESENT_WORKER，默认开）----
++  // 主线程只把 present 请求（image idx + wait sem）入队；worker 在 FIFO 里阻塞不影响主循环。
++  // 队列/交换链 host 访问统一由 queue_mu_ 串行（Vulkan 要求 externally synchronized）。
++  struct PresentJob {
++    uint32_t slot = 0;
++    uint32_t count = 0;
++    uint32_t idx[kMaxPresentFrames] = {};
++    VkSemaphore sems[kMaxPresentFrames] = {};
++  };
++  void PresentWorkerStart();
++  void PresentWorkerStop();  // 排空所有已入队 job 后 join；Shutdown/重建前必调
++  void PresentWorkerLoop();
++  bool EnqueuePresentJob(uint32_t slot, const uint32_t* idx, const VkSemaphore* sems, uint32_t count);
++  std::unique_lock<std::mutex> LockQueueTracked();
++  VkResult QueueSubmitLocked(const VkSubmitInfo* si, VkFence fence);
++  void MarkPresentPending(uint32_t slot);
+ 
+   // --- 配置 ---
+   std::array<HANDLE, kPipelineSlots> cfg_handles_{};
+@@ -390,9 +419,25 @@
+   //     之后执行（6.5ms present 阻塞与下一对 infer 重叠）。XMX_NPU_DEFER_PRESENT 可覆盖默认。
+   bool npu_defer_present_ = false;
+   bool npu_defer_active_ = false;
++  uint32_t npu_defer_slot_ = 0;  // 被延迟 present 的 pair 所在槽（worker 需要它来置 done）
+   uint32_t npu_defer_idx_[kMaxPresentFrames] = {};
+   VkSemaphore npu_defer_sems_[kMaxPresentFrames] = {};
+   uint32_t npu_defer_count_ = 0;
++  // ---- [present-worker] 状态 ----
++  bool present_worker_on_ = false;
++  std::thread present_thread_;
++  bool present_thread_running_ = false;
++  std::mutex present_mu_;              // 保护 present_jobs_ / present_stop_
++  std::condition_variable present_cv_;
++  std::deque<PresentJob> present_jobs_;
++  bool present_stop_ = false;
++  std::array<std::atomic<bool>, kSlots> present_worker_done_{};  // 该槽 present 调用已全部发出
++  std::atomic<bool> present_worker_failed_{false};
++  std::atomic<int> present_worker_err_{0};
++  std::mutex queue_mu_;  // queue_/swapchain 的 host 访问串行（submit/acquire/present 共用）
++  std::mutex pace_mu_;   // 保护 pace_*（主线程 take_present_pace 与 worker 写并发）
++  std::vector<double> pace_wblk_ms_;
++  std::vector<double> pace_qwait_ms_;
+   // [npu-async] 每 2s 窗的分段累计（ms；take_npu_stats 读数后清零）
+   double na_acc_copy_ = 0.0, na_acc_start_ = 0.0, na_acc_presblk_ = 0.0;
+   double na_acc_inferwait_ = 0.0, na_acc_outcopy_ = 0.0, na_acc_cb2_ = 0.0, na_acc_epoch_ = 0.0;
+--- xmx-framegen/src/vk_renderer.cpp
++++ xmx-framegen-wpresent/src/vk_renderer.cpp
+@@ -1468,8 +1468,11 @@
+   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+   si.commandBufferCount = 1;
+   si.pCommandBuffers = &c0;
+-  VK_CHECK(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE));
+-  VK_CHECK(vkQueueWaitIdle(queue_));
++  {
++    std::lock_guard<std::mutex> qlk(queue_mu_);  // worker 还没启动；仍按统一规则持锁
++    VK_CHECK(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE));
++    VK_CHECK(vkQueueWaitIdle(queue_));
++  }
+   return true;
+ }
+ 
+@@ -1509,6 +1512,9 @@
+   height_ = cfg.height;
+   luid_ = cfg.adapter_luid;
+   present_mode_ = cfg.present_mode;
++  // [present-worker] vkQueuePresentKHR 线程（默认开）。XMX_PRESENT_WORKER=0 回旧的主线程
++  // 直接 present 路径（A/B 对照用）。每次 Init 重读，环境变量不变时各次重建一致。
++  present_worker_on_ = EnvFlag("XMX_PRESENT_WORKER", true);
+   synth_t_base_ = cfg.synth_t;
+   capture_count_ = cfg.capture_count > 0 ? std::min(cfg.capture_count, (int)kSlots) : (int)kSlots;
+   for (uint32_t i = 0; i < kSlots; ++i) slot_tex_[i] = i < (uint32_t)capture_count_ ? i : 0;
+@@ -1568,16 +1574,24 @@
+     int d = std::clamp(std::min(3, 10 - lag), 2, 4);
+     if (const int v = EnvInt("XMX_NPU_DEPTH", 0); v >= 2 && v <= 4) d = std::min(v, max_d);
+     npu_async_depth_ = d;
+-    // 延迟 present 的**默认**随 present 模式变：FIFO 下 present 阻塞 5–7ms，延迟到下一对
+-    // infer 窗口里重叠有收益；immediate/mailbox 下只白加 1 对（~17ms）显示延迟 → 默认关。
+-    // XMX_NPU_DEFER_PRESENT=1/0 可双向覆盖。
+-    npu_defer_present_ = EnvFlag("XMX_NPU_DEFER_PRESENT", present_mode_ == 0);
++    // 延迟 present 的默认：worker 关闭时沿用旧规则（FIFO=1，把 present 阻塞藏进下一对
++    // infer 窗口；非 FIFO=0）。worker 开启后主循环不再被 present 阻塞，defer 只剩「晚一对
++    // 显示」的纯延迟代价（~17–21ms）→ 默认关。XMX_NPU_DEFER_PRESENT=1/0 仍可双向覆盖。
++    npu_defer_present_ = EnvFlag("XMX_NPU_DEFER_PRESENT",
++                                 present_mode_ == 0 && !present_worker_on_);
++    Logf("[present-worker] %s（XMX_PRESENT_WORKER=1 默认；0=主线程直接 present 旧路径）",
++         present_worker_on_ ? "开启：present 请求入队，worker 线程 vkQueuePresentKHR"
++                            : "关闭");
+     if (ifnet_npu_) {
+       Logf("[ifnet-npu] 异步流水线: 开启（depth=%d, lag=%d）", npu_async_depth_, capture_lag_);
+-      Logf("[ifnet-npu] async: defer_present=%d（默认: FIFO=1/非FIFO=0；XMX_NPU_DEFER_PRESENT 可覆盖）",
++      Logf("[ifnet-npu] async: defer_present=%d（默认: worker 开=0 / worker 关且 FIFO=1；XMX_NPU_DEFER_PRESENT 可覆盖）",
+            npu_defer_present_ ? 1 : 0);
+     }
+   }
++
++  // worker 启动放在所有同步对象/管线建好之后、ready_ 之前：任何 RenderPair 都不会看到
++  // 半初始化的 worker。
++  if (present_worker_on_) PresentWorkerStart();
+ 
+   // 画质 A1–A3 已固化开启（A5 已删）。
+   Logf("[quality] A1 ringclamp=1 A2 mask_reweight=1 A3 static_exit=1（固定开启）");
+@@ -1651,6 +1665,11 @@
+   // NPU 异步：该槽的 NPU 对还没 finish → present 还没提交 → 不能算 retired（WGC 纹理不能提前释放）。
+   if (NpuSlotPending(slot)) return false;
+   if (slot >= kSlots || !present_pending_[slot]) return true;
++  // [present-worker] worker 还没把该槽的 present 请求全部发出去（或还在 vkQueuePresentKHR
++  // 里阻塞）→ 不能 retire：sem_render_/描述符仍被 worker 的 present 使用。present fence 可能
++  // 早已 signal（CB 在 present 调用之前就执行完），只查 fence 会提前复用 → 竞态。
++  if (present_worker_on_ && !present_worker_done_[slot].load(std::memory_order_acquire))
++    return false;
+   if (vkGetFenceStatus(device_, present_fence_[slot]) != VK_SUCCESS) return false;
+   vkResetFences(device_, 1, &present_fence_[slot]);
+   present_pending_[slot] = false;
+@@ -2036,30 +2055,57 @@
+ bool Renderer::AcquireSwapImages(uint32_t slot, uint32_t frames, uint32_t* idx) {
+   const double ta0 = NowSeconds();
+   for (uint32_t i = 0; i < frames; ++i) {
+-    VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, sem_acquire_[slot][i],
+-                                       VK_NULL_HANDLE, &idx[i]);
++    VkResult r;
++    if (present_worker_on_) {
++      // [present-worker] vkAcquireNextImageKHR 与 vkQueuePresentKHR 都要求 host 对 swapchain
++      // 外部同步 → 与 worker 共用 queue_mu_。但不能持锁阻塞在 acquire 里（worker 等着锁去
++      // present → 图片永远不归还 → 死锁）：用 timeout=0 轮询，每次调用期间持锁、轮询间放锁。
++      for (;;) {
++        {
++          // 不在这里记 qwait（轮询会很多次）；整个 acquire 的墙钟已由 pace_acq_ms_/等图 统计
++          std::lock_guard<std::mutex> qlk(queue_mu_);
++          r = vkAcquireNextImageKHR(device_, swapchain_, 0, sem_acquire_[slot][i],
++                                    VK_NULL_HANDLE, &idx[i]);
++        }
++        if (r != VK_TIMEOUT && r != VK_NOT_READY) break;
++        Sleep(1);
++      }
++    } else {
++      r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, sem_acquire_[slot][i],
++                                VK_NULL_HANDLE, &idx[i]);
++    }
+     if (r != VK_SUCCESS) {
+       Logf("[vk] acquire 失败: %s", vk_result_name(r));
+       return false;
+     }
+   }
+-  pace_acq_ms_.push_back((NowSeconds() - ta0) * 1000.0);
++  {
++    std::lock_guard<std::mutex> pl(pace_mu_);
++    pace_acq_ms_.push_back((NowSeconds() - ta0) * 1000.0);
++  }
+   return true;
+ }
+ 
+ // [pace] 包一层 vkQueuePresentKHR：记录每次 present 的提交时刻（QPC 秒）与调用阻塞时长。
+ //   间隔样本 = 本次 present 开始时刻 − 上次 present 开始时刻；同一对的两次 present 也各记一次
+ //   （burst 会表现为 <4ms 桶 + 下一对之前的 10–40ms 桶），FIFO 队列里的 wait 体现为 blk。
+-VkResult Renderer::QueuePresentRecorded(const VkPresentInfoKHR* pi) {
++VkResult Renderer::QueuePresentRecorded(const VkPresentInfoKHR* pi, bool from_worker) {
+   const double t0 = NowSeconds();
+-  const VkResult pr = vkQueuePresentKHR(queue_, pi);
++  VkResult pr;
++  {
++    std::lock_guard<std::mutex> qlk(queue_mu_);  // host 对 queue_ 的外部同步
++    pr = vkQueuePresentKHR(queue_, pi);
++  }
+   const double t1 = NowSeconds();
+-  if (pace_last_present_qpc_ > 0.0) {
+-    const double dt_ms = (t0 - pace_last_present_qpc_) * 1000.0;
+-    if (dt_ms > 0.0 && dt_ms < 60000.0) pace_intervals_ms_.push_back(dt_ms);
+-  }
+-  pace_last_present_qpc_ = t0;
+-  pace_blk_ms_.push_back((t1 - t0) * 1000.0);
++  {
++    std::lock_guard<std::mutex> pl(pace_mu_);
++    if (pace_last_present_qpc_ > 0.0) {
++      const double dt_ms = (t0 - pace_last_present_qpc_) * 1000.0;
++      if (dt_ms > 0.0 && dt_ms < 60000.0) pace_intervals_ms_.push_back(dt_ms);
++    }
++    pace_last_present_qpc_ = t0;
++    (from_worker ? pace_wblk_ms_ : pace_blk_ms_).push_back((t1 - t0) * 1000.0);
++  }
+   return pr;
+ }
+ 
+@@ -2067,6 +2113,7 @@
+ bool Renderer::take_present_pace(PresentPaceStats* out) {
+   if (!out) return false;
+   *out = PresentPaceStats{};
++  std::lock_guard<std::mutex> pl(pace_mu_);
+   const size_t n = pace_intervals_ms_.size();
+   // [opt-pacing] acquire 耗时（等图）：无论有没有 present 间隔样本都先收走
+   out->acq_n = static_cast<uint32_t>(pace_acq_ms_.size());
+@@ -2080,27 +2127,25 @@
+     out->acq_max_ms = amax;
+   }
+   pace_acq_ms_.clear();
+-  if (n == 0) {
+-    pace_blk_ms_.clear();
+-    return out->acq_n > 0;
+-  }
+-  double sum = 0.0;
+-  for (double v : pace_intervals_ms_) {
+-    sum += v;
+-    if (v < 4.0) ++out->hist[0];
+-    else if (v < 10.0) ++out->hist[1];
+-    else if (v < 20.0) ++out->hist[2];
+-    else if (v < 40.0) ++out->hist[3];
+-    else ++out->hist[4];
+-    if (v > 12.0) ++out->over12;
+-  }
+-  std::vector<double> sorted = pace_intervals_ms_;
+-  std::sort(sorted.begin(), sorted.end());
+-  out->n = static_cast<uint32_t>(n);
+-  out->avg_ms = sum / static_cast<double>(n);
+-  out->p50_ms = sorted[(n - 1) / 2];
+-  out->p90_ms = sorted[std::min(n - 1, static_cast<size_t>(n * 9 / 10))];
+-  out->max_ms = sorted.back();
++  if (n > 0) {
++    double sum = 0.0;
++    for (double v : pace_intervals_ms_) {
++      sum += v;
++      if (v < 4.0) ++out->hist[0];
++      else if (v < 10.0) ++out->hist[1];
++      else if (v < 20.0) ++out->hist[2];
++      else if (v < 40.0) ++out->hist[3];
++      else ++out->hist[4];
++      if (v > 12.0) ++out->over12;
++    }
++    std::vector<double> sorted = pace_intervals_ms_;
++    std::sort(sorted.begin(), sorted.end());
++    out->n = static_cast<uint32_t>(n);
++    out->avg_ms = sum / static_cast<double>(n);
++    out->p50_ms = sorted[(n - 1) / 2];
++    out->p90_ms = sorted[std::min(n - 1, static_cast<size_t>(n * 9 / 10))];
++    out->max_ms = sorted.back();
++  }
+   out->blk_n = static_cast<uint32_t>(pace_blk_ms_.size());
+   if (!pace_blk_ms_.empty()) {
+     double bsum = 0.0, bmax = 0.0;
+@@ -2111,14 +2156,159 @@
+     out->blk_avg_ms = bsum / static_cast<double>(pace_blk_ms_.size());
+     out->blk_max_ms = bmax;
+   }
++  out->wblk_n = static_cast<uint32_t>(pace_wblk_ms_.size());
++  if (!pace_wblk_ms_.empty()) {
++    double bsum = 0.0, bmax = 0.0;
++    for (double v : pace_wblk_ms_) {
++      bsum += v;
++      if (v > bmax) bmax = v;
++    }
++    out->wblk_avg_ms = bsum / static_cast<double>(pace_wblk_ms_.size());
++    out->wblk_max_ms = bmax;
++  }
++  out->qwait_n = static_cast<uint32_t>(pace_qwait_ms_.size());
++  if (!pace_qwait_ms_.empty()) {
++    double wsum = 0.0, wmax = 0.0;
++    for (double v : pace_qwait_ms_) {
++      wsum += v;
++      if (v > wmax) wmax = v;
++    }
++    out->qwait_avg_ms = wsum / static_cast<double>(pace_qwait_ms_.size());
++    out->qwait_max_ms = wmax;
++  }
+   pace_intervals_ms_.clear();
+   pace_blk_ms_.clear();
++  pace_wblk_ms_.clear();
++  pace_qwait_ms_.clear();
++  return out->acq_n > 0 || out->n > 0 || out->blk_n > 0 || out->wblk_n > 0 || out->qwait_n > 0;
++}
++
++// ================================================================ [present-worker]
++// XMX_PRESENT_WORKER=1（默认）：主线程只把 present 请求（image idx + wait sem）入队，worker
++// 线程做真正的 vkQueuePresentKHR。FIFO 下 vkQueuePresentKHR 可能阻塞（等 vblank/队列空位），
++// 放 worker 后它只占 worker 的墙钟。Vulkan 外部同步：
++//   * queue_ 的所有操作（submit/acquire/present）都持 queue_mu_（host 对 queue 串行）；
++//   * vkAcquireNextImageKHR 与 vkQueuePresentKHR 都要 host 对 swapchain 串行 → 同一把 queue_mu_；
++//     acquire 用 timeout=0 轮询、调用期间才持锁（不能持锁阻塞等图，否则 worker 拿不到锁去
++//     present → 图永远不归还 → 死锁）；
++//   * sem_render_ 只在 main 的 submit(signal)→worker 的 present(wait) 之间传递：main 在
++//     post 之后不再碰它，直到 TryRetirePresent 看到 present_worker_done_ 且 present fence 完成；
++//   * 重建/Shutdown 前 PresentWorkerStop() 排空队列并 join（不会对已销毁 swapchain present）。
++
++VkResult Renderer::QueueSubmitLocked(const VkSubmitInfo* si, VkFence fence) {
++  auto qlk = LockQueueTracked();
++  return vkQueueSubmit(queue_, 1, si, fence);
++}
++
++// 主线程取 queue_mu_：记录等锁时间（[pace] qwait = 主循环真正被 present 串行挡住的墙钟）
++std::unique_lock<std::mutex> Renderer::LockQueueTracked() {
++  const double t0 = NowSeconds();
++  std::unique_lock<std::mutex> lk(queue_mu_);
++  const double wait_ms = (NowSeconds() - t0) * 1000.0;
++  {
++    std::lock_guard<std::mutex> pl(pace_mu_);
++    pace_qwait_ms_.push_back(wait_ms);
++  }
++  return lk;
++}
++
++// present_pending_=true 的同时把 worker done 清 false：defer 时 job 会晚一对才入队，
++// 期间 TryRetirePresent 不能凭（上一对的）旧 done=true 提前 retire。
++void Renderer::MarkPresentPending(uint32_t slot) {
++  present_pending_[slot] = true;
++  if (present_worker_on_) present_worker_done_[slot].store(false, std::memory_order_release);
++}
++
++bool Renderer::EnqueuePresentJob(uint32_t slot, const uint32_t* idx, const VkSemaphore* sems,
++                                 uint32_t count) {
++  if (slot >= kSlots || count == 0 || count > kMaxPresentFrames) return false;
++  PresentJob job;
++  job.slot = slot;
++  job.count = count;
++  for (uint32_t i = 0; i < count; ++i) {
++    job.idx[i] = idx[i];
++    job.sems[i] = sems[i];
++  }
++  {
++    std::lock_guard<std::mutex> lk(present_mu_);
++    present_jobs_.push_back(job);
++  }
++  present_cv_.notify_one();
+   return true;
+ }
+ 
+-// 逐张 present（每张等各自的 render 信号量）；失败返回 false
++void Renderer::PresentWorkerStart() {
++  std::lock_guard<std::mutex> lk(present_mu_);
++  present_stop_ = false;
++  present_jobs_.clear();
++  present_worker_failed_.store(false);
++  present_worker_err_.store(0);
++  for (auto& d : present_worker_done_) d.store(false);
++  present_thread_ = std::thread(&Renderer::PresentWorkerLoop, this);
++  present_thread_running_ = true;
++  Logf("[present-worker] 线程已启动（vkQueuePresentKHR 异步化；主线程只入队）");
++}
++
++// 停止：先让 worker 处理完 present_jobs_ 里已入队的请求（不能丢 sem wait / 已 acquire 的图），
++// 再 join。Shutdown/Init/重建（toggle/resize/渲染失败）前调用 —— 不会对已销毁的 swapchain present。
++void Renderer::PresentWorkerStop() {
++  if (!present_thread_running_) return;
++  {
++    std::lock_guard<std::mutex> lk(present_mu_);
++    present_stop_ = true;
++  }
++  present_cv_.notify_all();
++  if (present_thread_.joinable()) present_thread_.join();
++  present_thread_running_ = false;
++  present_stop_ = false;
++  {
++    std::lock_guard<std::mutex> lk(present_mu_);
++    present_jobs_.clear();
++  }
++  Logf("[present-worker] 已排空并停止（join）");
++}
++
++void Renderer::PresentWorkerLoop() {
++  for (;;) {
++    PresentJob job;
++    {
++      std::unique_lock<std::mutex> lk(present_mu_);
++      present_cv_.wait(lk, [this] { return present_stop_ || !present_jobs_.empty(); });
++      if (present_jobs_.empty()) {
++        if (present_stop_) break;
++        continue;
++      }
++      job = present_jobs_.front();
++      present_jobs_.pop_front();
++    }
++    VkResult err = VK_SUCCESS;
++    for (uint32_t i = 0; i < job.count; ++i) {
++      VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
++      pi.waitSemaphoreCount = 1;
++      pi.pWaitSemaphores = &job.sems[i];
++      pi.swapchainCount = 1;
++      pi.pSwapchains = &swapchain_;
++      pi.pImageIndices = &job.idx[i];
++      const VkResult pr = QueuePresentRecorded(&pi, true);
++      if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) { err = pr; break; }
++    }
++    if (err != VK_SUCCESS) {
++      if (!present_worker_failed_.exchange(true)) {
++        Logf("[present-worker] present 失败: %s（slot=%u）→ 调度重建", vk_result_name(err), job.slot);
++      }
++      present_worker_err_.store(static_cast<int>(err));
++    }
++    // done 的含义：该槽的 present 调用已全部返回（无论成功/失败）。失败时 main 下一帧
++    // RenderPair 看到 present_worker_failed_ → false → Shutdown/重建。
++    present_worker_done_[job.slot].store(true, std::memory_order_release);
++  }
++}
++
++// 逐张 present（每张等各自的 render 信号量）；失败返回 false。
++// worker 开启时只入队（slot 用于 done 标记），否则立即在调用线程 present（旧路径）。
+ bool Renderer::PresentSwapImages(const uint32_t* idx, const VkSemaphore* signal_sems,
+-                                 uint32_t count) {
++                                 uint32_t count, uint32_t slot) {
++  if (present_worker_on_) return EnqueuePresentJob(slot, idx, signal_sems, count);
+   for (uint32_t i = 0; i < count; ++i) {
+     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+     pi.waitSemaphoreCount = 1;
+@@ -2209,6 +2399,11 @@
+ // 该槽上一次 present 的 CB 必须已完成才能复用（DDA 路径靠这里；零拷贝 main 已 TryRetirePresent）
+ void Renderer::WaitPresentSlot(uint32_t slot) {
+   if (present_pending_[slot]) {
++    // [present-worker] worker 可能还没把该槽的 present 调用发完（还在队列里/阻塞中）。
++    // 先等它把 present 调用全部返回（done），再等 present fence 并回收。
++    if (present_worker_on_) {
++      while (!present_worker_done_[slot].load(std::memory_order_acquire)) Sleep(0);
++    }
+     vkWaitForFences(device_, 1, &present_fence_[slot], VK_TRUE, UINT64_MAX);
+     vkResetFences(device_, 1, &present_fence_[slot]);
+     present_pending_[slot] = false;
+@@ -2401,7 +2596,7 @@
+   s.commandBufferCount = 1;
+   s.pCommandBuffers = &cmd;
+   VK_CHECK(vkResetFences(device_, 1, &fence));
+-  VK_CHECK(vkQueueSubmit(queue_, 1, &s, fence));
++  VK_CHECK(QueueSubmitLocked(&s, fence));
+   fence_pending_[slot] = true;
+ 
+   NpuPendingPair& P = npu_pending_[slot];
+@@ -2425,7 +2620,7 @@
+   const uint32_t cnt = npu_defer_count_;
+   npu_defer_count_ = 0;
+   if (cnt == 0) return true;
+-  return PresentSwapImages(npu_defer_idx_, npu_defer_sems_, cnt);
++  return PresentSwapImages(npu_defer_idx_, npu_defer_sems_, cnt, npu_defer_slot_);
+ }
+ 
+ // Finish：按 FIFO 完成最老的 pending 对。
+@@ -2550,10 +2745,10 @@
+   sp.pSignalSemaphores = signal_sems;
+ 
+   VK_CHECK(vkResetFences(device_, 1, &fence));
+-  VK_CHECK(vkQueueSubmit(queue_, 1, &s2, fence));
++  VK_CHECK(QueueSubmitLocked(&s2, fence));
+   fence_pending_[slot] = true;
+-  VK_CHECK(vkQueueSubmit(queue_, 1, &sp, present_fence_[slot]));
+-  present_pending_[slot] = true;
++  VK_CHECK(QueueSubmitLocked(&sp, present_fence_[slot]));
++  MarkPresentPending(slot);
+   if (lfdbg) Logf("[lowfps-dbg] 8) CB2+present CB submitted");
+   // epoch = 等 CB1 + copy + start + wait infer + outcopy + CB2 录制/acquire/present 录制/提交；
+   // 不含与 infer overlap 的 present 阻塞（presblk_ms 单列，[npu-async] 里报）。
+@@ -2569,9 +2764,10 @@
+       npu_defer_sems_[i] = signal_sems[i];
+     }
+     npu_defer_count_ = frames;
++    npu_defer_slot_ = slot;
+     npu_defer_active_ = true;
+   } else {
+-    if (!PresentSwapImages(idx, signal_sems, frames)) return false;
++    if (!PresentSwapImages(idx, signal_sems, frames, slot)) return false;
+   }
+   if (lfdbg) Logf("[lowfps-dbg] 9) defer=%d done", (int)npu_defer_present_);
+ 
+@@ -2676,6 +2872,13 @@
+   const bool want_synth = frames > 1;
+   npu_last_finished_src_ts_ = 0;  // [lat] 仅本次 Finish 的对才有值
+   last_presblk_ms_ = 0.0f;        // [lowfps-fix] 仅本次 RenderPair 的 Finish 才记 presblk
++  // [present-worker] worker 里 vkQueuePresentKHR 失败（OUT_OF_DATE/DEVICE_LOST 等）：
++  // 返回 false → main 走 renderer.Shutdown()/Init(cfg) 重建。异步错误只能这样带回主循环。
++  if (present_worker_on_ && present_worker_failed_.load(std::memory_order_acquire)) {
++    Logf("[present-worker] 检测到 worker present 失败 (err=%d) → RenderPair 返回 false 触发重建",
++         present_worker_err_.load());
++    return false;
++  }
+ 
+   // ---- NPU 异步流水线：合成帧走 Start/Finish 双阶段；单帧先收尾 pending 再走原单帧路径 ----
+   if (ifnet_active_ && ifnet_npu_) {
+@@ -2871,20 +3074,25 @@
+   //   1) compute：不等 acquire，完成即 signal fence_——CPU 等栅栏回归 GPU 真实工作量
+   //   2) present：等 compute 完成 + acquire（vsync 节拍），signal 各自的 present fence
+   // 一次 vkQueueSubmit 只能挂一个 fence，两次提交才能让两个 fence 各司其职。
+-  VK_CHECK(vkQueueSubmit(queue_, 1, &si[0], fence));
++  VK_CHECK(QueueSubmitLocked(&si[0], fence));
+   fence_pending_[slot] = true;
+-  VK_CHECK(vkQueueSubmit(queue_, 1, &si[1], present_fence_[slot]));
+-  present_pending_[slot] = true;
++  VK_CHECK(QueueSubmitLocked(&si[1], present_fence_[slot]));
++  MarkPresentPending(slot);
+ 
+   // 一个 swapchain 每次 present 只能给一个 image，所以逐帧 present（同队列保证顺序）
+   // 本次只呈现前面的帧；最后一帧留到下一次 RenderPair 开头。
+   // 这样主循环在 RenderPair 之间的采集/等待工作能藏进两次垂直同步之间。
+-  const uint32_t direct = frames > 1 ? frames - 1 : 1;
+-  if (!PresentSwapImages(idx, signal_sems, direct)) return false;
+-  if (frames > 1) {
+-    pending_present_ = true;
+-    pending_present_sem_ = signal_sems[frames - 1];
+-    pending_present_image_ = idx[frames - 1];
++  // [present-worker] worker 开启时整批立即入队（异步，无需分拆呈现/延迟最后一帧）。
++  if (present_worker_on_) {
++    if (!PresentSwapImages(idx, signal_sems, frames, slot)) return false;
++  } else {
++    const uint32_t direct = frames > 1 ? frames - 1 : 1;
++    if (!PresentSwapImages(idx, signal_sems, direct, slot)) return false;
++    if (frames > 1) {
++      pending_present_ = true;
++      pending_present_sem_ = signal_sems[frames - 1];
++      pending_present_image_ = idx[frames - 1];
++    }
+   }
+ 
+   last_present_ms_ = static_cast<float>((NowSeconds() - tPres) * 1000.0);
+@@ -2976,7 +3184,7 @@
+     si.pCommandBuffers = &cmd;
+     const double ta = NowSeconds();
+     vkResetFences(device_, 1, &fence);
+-    if (vkQueueSubmit(queue_, 1, &si, fence) != VK_SUCCESS ||
++    if (QueueSubmitLocked(&si, fence) != VK_SUCCESS ||
+         vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+       Logf("[ifnet-bench] npuin 提交/等待失败");
+       return;
+@@ -3002,7 +3210,7 @@
+     vkEndCommandBuffer(cmd);
+     const double tb = NowSeconds();
+     vkResetFences(device_, 1, &fence);
+-    if (vkQueueSubmit(queue_, 1, &si, fence) != VK_SUCCESS ||
++    if (QueueSubmitLocked(&si, fence) != VK_SUCCESS ||
+         vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+       Logf("[ifnet-bench] npuout 提交/等待失败");
+       return;
+@@ -3107,7 +3315,7 @@
+     si.pCommandBuffers = &cmd;
+     const double t0 = NowSeconds();
+     vkResetFences(device_, 1, &fence);
+-    vkQueueSubmit(queue_, 1, &si, fence);
++    QueueSubmitLocked(&si, fence);
+     vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+     total_ms += (NowSeconds() - t0) * 1000.0;
+     // 读 4 .. (qmax-1)：包含 8 个阶段点 + 逐 dispatch 打点（0..3 基准里没写，不能一起读）
+@@ -3154,8 +3362,13 @@
+ //   关键 2：have_prev_ 残留 true → 拿新分配、未初始化的 prev_image_ 当上一帧插值（花屏）。
+ //   其余是 NPU 异步队列/延迟统计等跨帧状态。
+ void Renderer::ResetRuntimeState() {
++  // [present-worker] 先排空+join worker（如果还在跑）——之后才允许清状态/销毁句柄。
++  PresentWorkerStop();
+   fence_pending_.fill(false);
+   present_pending_.fill(false);
++  for (auto& d : present_worker_done_) d.store(false);
++  present_worker_failed_.store(false);
++  present_worker_err_.store(0);
+   pending_present_ = false;
+   pending_present_sem_ = VK_NULL_HANDLE;
+   pending_present_image_ = 0;
+@@ -3173,6 +3386,7 @@
+   npu_defer_present_ = false;
+   npu_defer_active_ = false;
+   npu_defer_count_ = 0;
++  npu_defer_slot_ = 0;
+   for (uint32_t i = 0; i < kMaxPresentFrames; ++i) npu_defer_sems_[i] = VK_NULL_HANDLE;
+   na_acc_copy_ = na_acc_start_ = na_acc_presblk_ = 0.0;
+   na_acc_inferwait_ = na_acc_outcopy_ = na_acc_cb2_ = na_acc_epoch_ = 0.0;
+@@ -3181,6 +3395,8 @@
+   pace_intervals_ms_.clear();
+   pace_blk_ms_.clear();
+   pace_acq_ms_.clear();
++  pace_wblk_ms_.clear();
++  pace_qwait_ms_.clear();
+   acc_flow_ = acc_refine_ = acc_render_ = 0.0;
+   acc_frames_ = 0;
+   for (double& v : ifnet_acc_) v = 0.0;
+@@ -3194,6 +3410,9 @@
+ }
+ 
+ void Renderer::Shutdown() {
++  // [present-worker] 销毁 swapchain/semaphore 前：先把队列里的 present 全部做完并 join
++  // （worker 可能正阻塞在 vkQueuePresentKHR；不能对已销毁的 swapchain present）。
++  PresentWorkerStop();
+   if (device_ == VK_NULL_HANDLE) {
+     ifnet_npu_impl_.Shutdown();
+     if (instance_ != VK_NULL_HANDLE) vkDestroyInstance(instance_, nullptr);
+--- xmx-framegen/src/main.cpp
++++ xmx-framegen-wpresent/src/main.cpp
+@@ -2681,14 +2681,18 @@
+           Renderer::PresentPaceStats ps;
+           if (renderer.take_present_pace(&ps)) {
+             if (verbose) {
+-              Logf("[pace] present 间隔 ms: <4:%u 4-10:%u 10-20:%u 20-40:%u >40:%u | avg %.2f / p50 %.2f / p90 %.2f / max %.2f | >12ms %u/%u | 调用阻塞 avg %.2f / max %.2f ms (n=%u) | 等图 avg %.2f / max %.2f ms (n=%u)",
++              Logf("[pace] present 间隔 ms: <4:%u 4-10:%u 10-20:%u 20-40:%u >40:%u | avg %.2f / p50 %.2f / p90 %.2f / max %.2f | >12ms %u/%u | 调用阻塞[主线程] avg %.2f / max %.2f ms (n=%u) | worker阻塞 avg %.2f / max %.2f ms (n=%u) | 等锁 avg %.2f / max %.2f ms (n=%u) | 等图 avg %.2f / max %.2f ms (n=%u)",
+                    ps.hist[0], ps.hist[1], ps.hist[2], ps.hist[3], ps.hist[4], ps.avg_ms, ps.p50_ms,
+                    ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.blk_avg_ms, ps.blk_max_ms, ps.blk_n,
++                   ps.wblk_avg_ms, ps.wblk_max_ms, ps.wblk_n, ps.qwait_avg_ms, ps.qwait_max_ms,
++                   ps.qwait_n,
+                    ps.acq_avg_ms, ps.acq_max_ms, ps.acq_n);
+             } else {
+-              Logf("[pace] present 间隔 p50 %.2f / p90 %.2f / max %.2f ms | >12ms %u/%u | 阻塞 avg %.2f / max %.2f | 等图 avg %.2f / max %.2f | loop other %.0f ms",
++              Logf("[pace] present 间隔 p50 %.2f / p90 %.2f / max %.2f ms | >12ms %u/%u | 阻塞[主线程] avg %.2f / max %.2f (n=%u) | worker阻塞 avg %.2f / max %.2f (n=%u) | 等锁 avg %.2f / max %.2f (n=%u) | 等图 avg %.2f / max %.2f | loop other %.0f ms",
+                    ps.p50_ms, ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.blk_avg_ms,
+-                   ps.blk_max_ms, ps.acq_avg_ms, ps.acq_max_ms, loopOtherMs);
++                   ps.blk_max_ms, ps.blk_n, ps.wblk_avg_ms, ps.wblk_max_ms, ps.wblk_n,
++                   ps.qwait_avg_ms, ps.qwait_max_ms, ps.qwait_n, ps.acq_avg_ms, ps.acq_max_ms,
++                   loopOtherMs);
+             }
+           }
+         }

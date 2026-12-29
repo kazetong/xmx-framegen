@@ -1,0 +1,1549 @@
+{
+ "runs": [
+  {
+   "prefix": "run1",
+   "meta": {
+    "startedAt": "2026-12-20 14:07:55.389",
+    "beforeLines": 178215,
+    "beforeBytes": 22186922,
+    "cfgHashBefore": "2CCBA0B361C81D89FAA56F6DF01E0B95B66EBF07B33210502F7DDCDF02866EDF",
+    "cfgBefore": "# xmx-framegen \r\nfg=1\nstats=1\r\nmult=2\r\nxmx=1\r\nifnet=1\r\nnpu=1\r\nlayered=1\r\nwda=1\r\nhide=0\r\ncopy=1\r\nmutex=1\r\nplaincopy=0\r\ncapture=wgc\r\ndiag=0\r\nbench=0\r\npresent=fifo\r\nlag=1\nauto=1\r\nwindow=StellarBlade\r\n",
+    "exeHashBefore": "949B5E6A79907C75156D9564D07EDC3175B181583EF4F466CEFB15CFA615B0C2",
+    "exeSizeBefore": 1560163,
+    "lnkTarget": "C:\\Users\\xiaozheng\\AppData\\Local\\xmx-framegen\\xmx_framegen.exe",
+    "lnkWorkDir": "C:\\Users\\xiaozheng\\AppData\\Local\\xmx-framegen",
+    "fakePid": 31328,
+    "hwnd": 4722946,
+    "tHwnd": "14:07:56.878",
+    "fgBeforeLaunch": 4722946,
+    "fgIsFake": true,
+    "tLaunch": "14:07:59.605",
+    "xmxPid": 33024,
+    "latCountAtStop": 8,
+    "fakeExitedNaturally": false,
+    "afterLines": 178373,
+    "afterBytes": 22205871,
+    "cfgHashAfter": "2CCBA0B361C81D89FAA56F6DF01E0B95B66EBF07B33210502F7DDCDF02866EDF",
+    "cfgAfter": "# xmx-framegen \r\nfg=1\nstats=1\r\nmult=2\r\nxmx=1\r\nifnet=1\r\nnpu=1\r\nlayered=1\r\nwda=1\r\nhide=0\r\ncopy=1\r\nmutex=1\r\nplaincopy=0\r\ncapture=wgc\r\ndiag=0\r\nbench=0\r\npresent=fifo\r\nlag=1\nauto=1\r\nwindow=StellarBlade\r\n",
+    "cfgSame": true,
+    "exeHashAfter": "949B5E6A79907C75156D9564D07EDC3175B181583EF4F466CEFB15CFA615B0C2",
+    "exeSizeAfter": 1560163,
+    "xmxRemaining": [],
+    "fakeRemaining": [],
+    "finishedAt": "2026-12-20 14:08:38.822"
+   },
+   "evidence": {
+    "lines": 158,
+    "n_backend_rife_npu_lines": 1,
+    "backend_line": "[backend] XMX_FG_BACKEND=rife_npu（RIFE flow+mask，NPU f16+NPU_TURBO 128×256）",
+    "latency_line": "[latency] XMX_LAT_PRESET=zero → lag=1, XMX_NPU_DEPTH 默认=1（显式 XMX_NPU_DEPTH 优先）",
+    "rife_grid_line": "[rife-npu] RIFE flow 网格 = 256x128（XMX_FG_BACKEND=rife_npu, NPU f16+NPU_TURBO+ol2_latency OV 5.1）",
+    "rife_init_line": "[rife-npu] RIFE init 总耗时 0.17 s（compile+预热，一次性）",
+    "main_running_line": "[main] 运行中：Ctrl+Alt+Q 退出。XMX=on  IFRNet=on(RIFE-NPU)  刷新率=120Hz  倍率=手动",
+    "async_line": "[ifnet-npu] 异步流水线: 开启（depth=1, lag=1）",
+    "wgc_target_line": "[main] WGC 目标窗口: \"XMX Fake Game A - synthetic motion 60Hz\" hwnd=0000000000481102 rect=0,0 1920x1080",
+    "wgc_pool_line": "[wgc-zc] 池纹理发现: 10/10 张, 1920x1080 (持有帧 10, 耗时 250 ms)",
+    "wgc_zero_copy_line": "[capture] WGC 零拷贝模式: 10 张池纹理 1920x1080",
+    "auto_line": "[auto] 自动跟随前景游戏窗口: 开启（候选=可见/非最小化/非我方/非排除 + 全屏或面积≥屏60%；稳定≥1.0s 才切）",
+    "n_lat": 8,
+    "n_main_render": 8,
+    "n_fg_game_match": 8,
+    "n_fg_paused": 0,
+    "n_0x80070005": 0,
+    "n_wgc_init_fail": 0,
+    "n_fallback_dda": 0,
+    "n_wgc_zero_copy_lines": 1,
+    "n_wgc_pool_lines": 1,
+    "n_zero_copy_init_fail": 0,
+    "n_wgc_denied": 0,
+    "n_dda_capture_lines": 0
+   },
+   "windows": [
+    {
+     "main": "[main] 渲染 45.6 fps -> 输出 平均 2.49x (114 fps), 等帧+拿图 0.0/呈现 4.3/栅栏 0.0 ms, 单帧 4.41 ms | 源窗口 22.0 ms (45.4 fps)",
+     "render_fps": 45.6,
+     "out_ratio": 2.49,
+     "out_fps": 114.0,
+     "acq_last": 0.0,
+     "present_last": 4.3,
+     "fence_last": 0.0,
+     "frame_ms": 4.41,
+     "src_ms": 22.0,
+     "src_fps": 45.4,
+     "npuin": 0.41,
+     "prevcopy": 0.01,
+     "epoch": 4.88,
+     "perf_total": 5.31,
+     "infer": 3.47,
+     "infer_max": 3.84,
+     "cb1wait": 1.09,
+     "presblk": 0.0,
+     "perf_n": 91,
+     "defer": 0,
+     "lat_avg": 4.93,
+     "lat_max": 8.64,
+     "lat_n": 31,
+     "gap_avg": -4.9,
+     "gap_max": 28.74,
+     "gap_n": 92,
+     "drop_win": 9,
+     "drop_events": 1,
+     "drop_cum": 9,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 47,
+      "3": 45
+     },
+     "out_ratio_avg": 2.49,
+     "out_fps_lowfps": 114.0,
+     "src_ema": 45.4,
+     "src_span_ms": 22.4,
+     "drop_lowfps": 9
+    },
+    {
+     "main": "[main] 渲染 48.6 fps -> 输出 平均 2.42x (117 fps), 等帧+拿图 0.0/呈现 6.7/栅栏 0.0 ms, 单帧 6.79 ms | 源窗口 20.5 ms (48.7 fps)",
+     "render_fps": 48.6,
+     "out_ratio": 2.42,
+     "out_fps": 117.0,
+     "acq_last": 0.0,
+     "present_last": 6.7,
+     "fence_last": 0.0,
+     "frame_ms": 6.79,
+     "src_ms": 20.5,
+     "src_fps": 48.7,
+     "npuin": 0.47,
+     "prevcopy": 0.0,
+     "epoch": 5.08,
+     "perf_total": 5.55,
+     "infer": 3.44,
+     "infer_max": 3.67,
+     "cb1wait": 1.37,
+     "presblk": 0.0,
+     "perf_n": 98,
+     "defer": 0,
+     "lat_avg": 3.94,
+     "lat_max": 7.02,
+     "lat_n": 33,
+     "gap_avg": -5.11,
+     "gap_max": 0.4,
+     "gap_n": 98,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 9,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 57,
+      "3": 41
+     },
+     "out_ratio_avg": 2.42,
+     "out_fps_lowfps": 117.0,
+     "src_ema": 48.7,
+     "src_span_ms": 20.5,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 43.2 fps -> 输出 平均 2.72x (118 fps), 等帧+拿图 0.0/呈现 4.2/栅栏 0.0 ms, 单帧 4.29 ms | 源窗口 21.8 ms (45.9 fps)",
+     "render_fps": 43.2,
+     "out_ratio": 2.72,
+     "out_fps": 118.0,
+     "acq_last": 0.0,
+     "present_last": 4.2,
+     "fence_last": 0.0,
+     "frame_ms": 4.29,
+     "src_ms": 21.8,
+     "src_fps": 45.9,
+     "npuin": 0.46,
+     "prevcopy": 0.0,
+     "epoch": 5.52,
+     "perf_total": 5.99,
+     "infer": 3.45,
+     "infer_max": 3.68,
+     "cb1wait": 1.1,
+     "presblk": 0.0,
+     "perf_n": 87,
+     "defer": 0,
+     "lat_avg": 6.73,
+     "lat_max": 16.95,
+     "lat_n": 46,
+     "gap_avg": -4.93,
+     "gap_max": 8.66,
+     "gap_n": 87,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 9,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 29,
+      "3": 53,
+      "4": 5
+     },
+     "out_ratio_avg": 2.72,
+     "out_fps_lowfps": 118.0,
+     "src_ema": 45.9,
+     "src_span_ms": 23.2,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 46.3 fps -> 输出 平均 2.53x (117 fps), 等帧+拿图 0.0/呈现 6.4/栅栏 0.0 ms, 单帧 6.45 ms | 源窗口 23.3 ms (42.9 fps)",
+     "render_fps": 46.3,
+     "out_ratio": 2.53,
+     "out_fps": 117.0,
+     "acq_last": 0.0,
+     "present_last": 6.4,
+     "fence_last": 0.0,
+     "frame_ms": 6.45,
+     "src_ms": 23.3,
+     "src_fps": 42.9,
+     "npuin": 0.47,
+     "prevcopy": 0.0,
+     "epoch": 5.13,
+     "perf_total": 5.61,
+     "infer": 3.47,
+     "infer_max": 4.24,
+     "cb1wait": 1.16,
+     "presblk": 0.0,
+     "perf_n": 94,
+     "defer": 0,
+     "lat_avg": 5.25,
+     "lat_max": 12.85,
+     "lat_n": 65,
+     "gap_avg": -4.85,
+     "gap_max": 0.63,
+     "gap_n": 94,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 9,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 44,
+      "3": 50
+     },
+     "out_ratio_avg": 2.53,
+     "out_fps_lowfps": 117.0,
+     "src_ema": 42.9,
+     "src_span_ms": 21.6,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 47.4 fps -> 输出 平均 2.49x (118 fps), 等帧+拿图 0.0/呈现 4.1/栅栏 0.0 ms, 单帧 4.22 ms | 源窗口 19.1 ms (52.3 fps)",
+     "render_fps": 47.4,
+     "out_ratio": 2.49,
+     "out_fps": 118.0,
+     "acq_last": 0.0,
+     "present_last": 4.1,
+     "fence_last": 0.0,
+     "frame_ms": 4.22,
+     "src_ms": 19.1,
+     "src_fps": 52.3,
+     "npuin": 0.58,
+     "prevcopy": 0.0,
+     "epoch": 6.08,
+     "perf_total": 6.66,
+     "infer": 3.44,
+     "infer_max": 3.73,
+     "cb1wait": 1.2,
+     "presblk": 0.0,
+     "perf_n": 95,
+     "defer": 0,
+     "lat_avg": 7.26,
+     "lat_max": 21.34,
+     "lat_n": 66,
+     "gap_avg": -4.19,
+     "gap_max": 8.63,
+     "gap_n": 95,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 9,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 49,
+      "3": 45,
+      "4": 1
+     },
+     "out_ratio_avg": 2.49,
+     "out_fps_lowfps": 118.0,
+     "src_ema": 52.3,
+     "src_span_ms": 21.1,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 47.3 fps -> 输出 平均 2.48x (117 fps), 等帧+拿图 0.0/呈现 4.5/栅栏 0.0 ms, 单帧 4.63 ms | 源窗口 19.9 ms (50.2 fps)",
+     "render_fps": 47.3,
+     "out_ratio": 2.48,
+     "out_fps": 117.0,
+     "acq_last": 0.0,
+     "present_last": 4.5,
+     "fence_last": 0.0,
+     "frame_ms": 4.63,
+     "src_ms": 19.9,
+     "src_fps": 50.2,
+     "npuin": 0.52,
+     "prevcopy": 0.02,
+     "epoch": 5.12,
+     "perf_total": 5.66,
+     "infer": 3.44,
+     "infer_max": 3.65,
+     "cb1wait": 1.35,
+     "presblk": 0.0,
+     "perf_n": 95,
+     "defer": 0,
+     "lat_avg": 5.19,
+     "lat_max": 14.72,
+     "lat_n": 41,
+     "gap_avg": -4.91,
+     "gap_max": 2.02,
+     "gap_n": 95,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 9,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 49,
+      "3": 46
+     },
+     "out_ratio_avg": 2.48,
+     "out_fps_lowfps": 117.0,
+     "src_ema": 50.2,
+     "src_span_ms": 21.1,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 44.3 fps -> 输出 平均 2.66x (118 fps), 等帧+拿图 0.0/呈现 4.2/栅栏 0.0 ms, 单帧 4.28 ms | 源窗口 18.9 ms (53.0 fps)",
+     "render_fps": 44.3,
+     "out_ratio": 2.66,
+     "out_fps": 118.0,
+     "acq_last": 0.0,
+     "present_last": 4.2,
+     "fence_last": 0.0,
+     "frame_ms": 4.28,
+     "src_ms": 18.9,
+     "src_fps": 53.0,
+     "npuin": 0.4,
+     "prevcopy": 0.0,
+     "epoch": 5.15,
+     "perf_total": 5.56,
+     "infer": 3.47,
+     "infer_max": 3.84,
+     "cb1wait": 1.04,
+     "presblk": 0.0,
+     "perf_n": 89,
+     "defer": 0,
+     "lat_avg": 5.74,
+     "lat_max": 13.4,
+     "lat_n": 47,
+     "gap_avg": -5.09,
+     "gap_max": 0.48,
+     "gap_n": 89,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 9,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 31,
+      "3": 57,
+      "4": 1
+     },
+     "out_ratio_avg": 2.66,
+     "out_fps_lowfps": 118.0,
+     "src_ema": 53.0,
+     "src_span_ms": 22.6,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 43.1 fps -> 输出 平均 2.70x (116 fps), 等帧+拿图 0.0/呈现 5.7/栅栏 0.0 ms, 单帧 5.78 ms | 源窗口 23.5 ms (42.6 fps)",
+     "render_fps": 43.1,
+     "out_ratio": 2.7,
+     "out_fps": 116.0,
+     "acq_last": 0.0,
+     "present_last": 5.7,
+     "fence_last": 0.0,
+     "frame_ms": 5.78,
+     "src_ms": 23.5,
+     "src_fps": 42.6,
+     "npuin": 0.44,
+     "prevcopy": 0.0,
+     "epoch": 5.72,
+     "perf_total": 6.16,
+     "infer": 3.44,
+     "infer_max": 3.69,
+     "cb1wait": 1.19,
+     "presblk": 0.0,
+     "perf_n": 87,
+     "defer": 0,
+     "lat_avg": 7.63,
+     "lat_max": 25.32,
+     "lat_n": 37,
+     "gap_avg": -4.52,
+     "gap_max": 8.63,
+     "gap_n": 87,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 9,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 31,
+      "3": 51,
+      "4": 5
+     },
+     "out_ratio_avg": 2.7,
+     "out_fps_lowfps": 116.0,
+     "src_ema": 42.6,
+     "src_span_ms": 23.2,
+     "drop_lowfps": 0
+    }
+   ],
+   "summary": {
+    "steady_w2_w8": {
+     "lat_avg": {
+      "median": 5.74,
+      "min": 3.94,
+      "max": 7.63
+     },
+     "lat_max": {
+      "median": 14.72,
+      "min": 7.02,
+      "max": 25.32
+     },
+     "out_fps": {
+      "median": 117.0,
+      "min": 116.0,
+      "max": 118.0
+     },
+     "render_fps": {
+      "median": 46.3,
+      "min": 43.1,
+      "max": 48.6
+     },
+     "out_ratio": {
+      "median": 2.53,
+      "min": 2.42,
+      "max": 2.72
+     },
+     "src_fps": {
+      "median": 48.7,
+      "min": 42.6,
+      "max": 53.0
+     },
+     "src_ms": {
+      "median": 20.5,
+      "min": 18.9,
+      "max": 23.5
+     },
+     "infer": {
+      "median": 3.44,
+      "min": 3.44,
+      "max": 3.47
+     },
+     "infer_max": {
+      "median": 3.69,
+      "min": 3.65,
+      "max": 4.24
+     },
+     "cb1wait": {
+      "median": 1.19,
+      "min": 1.04,
+      "max": 1.37
+     },
+     "epoch": {
+      "median": 5.15,
+      "min": 5.08,
+      "max": 6.08
+     },
+     "npuin": {
+      "median": 0.47,
+      "min": 0.4,
+      "max": 0.58
+     },
+     "prevcopy": {
+      "median": 0.0,
+      "min": 0.0,
+      "max": 0.02
+     },
+     "perf_total": {
+      "median": 5.66,
+      "min": 5.55,
+      "max": 6.66
+     },
+     "gap_avg": {
+      "median": -4.91,
+      "min": -5.11,
+      "max": -4.19
+     },
+     "gap_max": {
+      "median": 2.02,
+      "min": 0.4,
+      "max": 8.66
+     },
+     "drop_win": {
+      "median": 0,
+      "min": 0,
+      "max": 0
+     },
+     "drop_cum": {
+      "median": 9,
+      "min": 9,
+      "max": 9
+     },
+     "drop_events": {
+      "median": 0,
+      "min": 0,
+      "max": 0
+     },
+     "drop_cum_events": {
+      "median": 1,
+      "min": 1,
+      "max": 1
+     },
+     "lat_n": {
+      "median": 46,
+      "min": 33,
+      "max": 66
+     },
+     "perf_n": {
+      "median": 94,
+      "min": 87,
+      "max": 98
+     },
+     "frame_ms": {
+      "median": 4.63,
+      "min": 4.22,
+      "max": 6.79
+     }
+    },
+    "last4_w5_w8": {
+     "lat_avg": {
+      "median": 6.5,
+      "min": 5.19,
+      "max": 7.63
+     },
+     "lat_max": {
+      "median": 18.03,
+      "min": 13.4,
+      "max": 25.32
+     },
+     "out_fps": {
+      "median": 117.5,
+      "min": 116.0,
+      "max": 118.0
+     },
+     "render_fps": {
+      "median": 45.8,
+      "min": 43.1,
+      "max": 47.4
+     },
+     "out_ratio": {
+      "median": 2.58,
+      "min": 2.48,
+      "max": 2.7
+     },
+     "src_fps": {
+      "median": 51.25,
+      "min": 42.6,
+      "max": 53.0
+     },
+     "src_ms": {
+      "median": 19.5,
+      "min": 18.9,
+      "max": 23.5
+     },
+     "infer": {
+      "median": 3.44,
+      "min": 3.44,
+      "max": 3.47
+     },
+     "infer_max": {
+      "median": 3.71,
+      "min": 3.65,
+      "max": 3.84
+     },
+     "cb1wait": {
+      "median": 1.19,
+      "min": 1.04,
+      "max": 1.35
+     },
+     "epoch": {
+      "median": 5.44,
+      "min": 5.12,
+      "max": 6.08
+     },
+     "npuin": {
+      "median": 0.48,
+      "min": 0.4,
+      "max": 0.58
+     },
+     "prevcopy": {
+      "median": 0.0,
+      "min": 0.0,
+      "max": 0.02
+     },
+     "perf_total": {
+      "median": 5.91,
+      "min": 5.56,
+      "max": 6.66
+     },
+     "gap_avg": {
+      "median": -4.71,
+      "min": -5.09,
+      "max": -4.19
+     },
+     "gap_max": {
+      "median": 5.33,
+      "min": 0.48,
+      "max": 8.63
+     },
+     "drop_win": {
+      "median": 0.0,
+      "min": 0,
+      "max": 0
+     },
+     "drop_cum": {
+      "median": 9.0,
+      "min": 9,
+      "max": 9
+     },
+     "drop_events": {
+      "median": 0.0,
+      "min": 0,
+      "max": 0
+     },
+     "drop_cum_events": {
+      "median": 1.0,
+      "min": 1,
+      "max": 1
+     },
+     "lat_n": {
+      "median": 44.0,
+      "min": 37,
+      "max": 66
+     },
+     "perf_n": {
+      "median": 92.0,
+      "min": 87,
+      "max": 95
+     },
+     "frame_ms": {
+      "median": 4.46,
+      "min": 4.22,
+      "max": 5.78
+     }
+    },
+    "all_w1_w8": {
+     "lat_avg": {
+      "median": 5.5,
+      "min": 3.94,
+      "max": 7.63
+     },
+     "lat_max": {
+      "median": 14.06,
+      "min": 7.02,
+      "max": 25.32
+     },
+     "out_fps": {
+      "median": 117.0,
+      "min": 114.0,
+      "max": 118.0
+     },
+     "render_fps": {
+      "median": 45.95,
+      "min": 43.1,
+      "max": 48.6
+     },
+     "out_ratio": {
+      "median": 2.51,
+      "min": 2.42,
+      "max": 2.72
+     },
+     "src_fps": {
+      "median": 47.3,
+      "min": 42.6,
+      "max": 53.0
+     },
+     "src_ms": {
+      "median": 21.15,
+      "min": 18.9,
+      "max": 23.5
+     },
+     "infer": {
+      "median": 3.45,
+      "min": 3.44,
+      "max": 3.47
+     },
+     "infer_max": {
+      "median": 3.71,
+      "min": 3.65,
+      "max": 4.24
+     },
+     "cb1wait": {
+      "median": 1.17,
+      "min": 1.04,
+      "max": 1.37
+     },
+     "epoch": {
+      "median": 5.14,
+      "min": 4.88,
+      "max": 6.08
+     },
+     "npuin": {
+      "median": 0.46,
+      "min": 0.4,
+      "max": 0.58
+     },
+     "prevcopy": {
+      "median": 0.0,
+      "min": 0.0,
+      "max": 0.02
+     },
+     "perf_total": {
+      "median": 5.63,
+      "min": 5.31,
+      "max": 6.66
+     },
+     "gap_avg": {
+      "median": -4.91,
+      "min": -5.11,
+      "max": -4.19
+     },
+     "gap_max": {
+      "median": 5.33,
+      "min": 0.4,
+      "max": 28.74
+     },
+     "drop_win": {
+      "median": 0.0,
+      "min": 0,
+      "max": 9
+     },
+     "drop_cum": {
+      "median": 9.0,
+      "min": 9,
+      "max": 9
+     },
+     "drop_events": {
+      "median": 0.0,
+      "min": 0,
+      "max": 1
+     },
+     "drop_cum_events": {
+      "median": 1.0,
+      "min": 1,
+      "max": 1
+     },
+     "lat_n": {
+      "median": 43.5,
+      "min": 31,
+      "max": 66
+     },
+     "perf_n": {
+      "median": 92.5,
+      "min": 87,
+      "max": 98
+     },
+     "frame_ms": {
+      "median": 4.52,
+      "min": 4.22,
+      "max": 6.79
+     }
+    }
+   },
+   "fake_telemetry": {
+    "telemetry_lines": 41,
+    "time_first": 0.012,
+    "time_last": 40.538,
+    "tick_hz_reported_last": 59.85,
+    "incremental_tick_hz_3_21s_median": 59.96,
+    "incremental_tick_hz_3_21s_min": 58.01,
+    "incremental_tick_hz_3_21s_max": 61.51
+   }
+  },
+  {
+   "prefix": "run2",
+   "meta": {
+    "startedAt": "2026-12-20 14:09:41.501",
+    "beforeLines": 178373,
+    "beforeBytes": 22205871,
+    "cfgHashBefore": "2CCBA0B361C81D89FAA56F6DF01E0B95B66EBF07B33210502F7DDCDF02866EDF",
+    "cfgBefore": "# xmx-framegen \r\nfg=1\nstats=1\r\nmult=2\r\nxmx=1\r\nifnet=1\r\nnpu=1\r\nlayered=1\r\nwda=1\r\nhide=0\r\ncopy=1\r\nmutex=1\r\nplaincopy=0\r\ncapture=wgc\r\ndiag=0\r\nbench=0\r\npresent=fifo\r\nlag=1\nauto=1\r\nwindow=StellarBlade\r\n",
+    "exeHashBefore": "949B5E6A79907C75156D9564D07EDC3175B181583EF4F466CEFB15CFA615B0C2",
+    "exeSizeBefore": 1560163,
+    "lnkTarget": "C:\\Users\\xiaozheng\\AppData\\Local\\xmx-framegen\\xmx_framegen.exe",
+    "lnkWorkDir": "C:\\Users\\xiaozheng\\AppData\\Local\\xmx-framegen",
+    "fakePid": 11748,
+    "hwnd": 13043632,
+    "tHwnd": "14:09:42.942",
+    "fgBeforeLaunch": 13043632,
+    "fgIsFake": true,
+    "tLaunch": "14:09:45.665",
+    "xmxPid": 34012,
+    "latCountAtStop": 8,
+    "fakeExitedNaturally": true,
+    "fakeExitCode": 0,
+    "afterLines": 178531,
+    "afterBytes": 22224824,
+    "cfgHashAfter": "2CCBA0B361C81D89FAA56F6DF01E0B95B66EBF07B33210502F7DDCDF02866EDF",
+    "cfgAfter": "# xmx-framegen \r\nfg=1\nstats=1\r\nmult=2\r\nxmx=1\r\nifnet=1\r\nnpu=1\r\nlayered=1\r\nwda=1\r\nhide=0\r\ncopy=1\r\nmutex=1\r\nplaincopy=0\r\ncapture=wgc\r\ndiag=0\r\nbench=0\r\npresent=fifo\r\nlag=1\nauto=1\r\nwindow=StellarBlade\r\n",
+    "cfgSame": true,
+    "exeHashAfter": "949B5E6A79907C75156D9564D07EDC3175B181583EF4F466CEFB15CFA615B0C2",
+    "exeSizeAfter": 1560163,
+    "xmxRemaining": [],
+    "fakeRemaining": [],
+    "finishedAt": "2026-12-20 14:10:38.678"
+   },
+   "evidence": {
+    "lines": 158,
+    "n_backend_rife_npu_lines": 1,
+    "backend_line": "[backend] XMX_FG_BACKEND=rife_npu（RIFE flow+mask，NPU f16+NPU_TURBO 128×256）",
+    "latency_line": "[latency] XMX_LAT_PRESET=zero → lag=1, XMX_NPU_DEPTH 默认=1（显式 XMX_NPU_DEPTH 优先）",
+    "rife_grid_line": "[rife-npu] RIFE flow 网格 = 256x128（XMX_FG_BACKEND=rife_npu, NPU f16+NPU_TURBO+ol2_latency OV 5.1）",
+    "rife_init_line": "[rife-npu] RIFE init 总耗时 0.09 s（compile+预热，一次性）",
+    "main_running_line": "[main] 运行中：Ctrl+Alt+Q 退出。XMX=on  IFRNet=on(RIFE-NPU)  刷新率=120Hz  倍率=手动",
+    "async_line": "[ifnet-npu] 异步流水线: 开启（depth=1, lag=1）",
+    "wgc_target_line": "[main] WGC 目标窗口: \"XMX Fake Game A - synthetic motion 60Hz\" hwnd=0000000000c707b0 rect=0,0 1920x1080",
+    "wgc_pool_line": "[wgc-zc] 池纹理发现: 10/10 张, 1920x1080 (持有帧 10, 耗时 203 ms)",
+    "wgc_zero_copy_line": "[capture] WGC 零拷贝模式: 10 张池纹理 1920x1080",
+    "auto_line": "[auto] 自动跟随前景游戏窗口: 开启（候选=可见/非最小化/非我方/非排除 + 全屏或面积≥屏60%；稳定≥1.0s 才切）",
+    "n_lat": 8,
+    "n_main_render": 8,
+    "n_fg_game_match": 8,
+    "n_fg_paused": 0,
+    "n_0x80070005": 0,
+    "n_wgc_init_fail": 0,
+    "n_fallback_dda": 0,
+    "n_wgc_zero_copy_lines": 1,
+    "n_wgc_pool_lines": 1,
+    "n_zero_copy_init_fail": 0,
+    "n_wgc_denied": 0,
+    "n_dda_capture_lines": 0
+   },
+   "windows": [
+    {
+     "main": "[main] 渲染 46.5 fps -> 输出 平均 2.40x (111 fps), 等帧+拿图 4.1/呈现 8.4/栅栏 0.0 ms, 单帧 8.44 ms | 源窗口 18.5 ms (54.0 fps)",
+     "render_fps": 46.5,
+     "out_ratio": 2.4,
+     "out_fps": 111.0,
+     "acq_last": 4.1,
+     "present_last": 8.4,
+     "fence_last": 0.0,
+     "frame_ms": 8.44,
+     "src_ms": 18.5,
+     "src_fps": 54.0,
+     "npuin": 0.43,
+     "prevcopy": 0.0,
+     "epoch": 5.26,
+     "perf_total": 5.69,
+     "infer": 3.45,
+     "infer_max": 3.77,
+     "cb1wait": 1.12,
+     "presblk": 0.0,
+     "perf_n": 92,
+     "defer": 0,
+     "lat_avg": 6.39,
+     "lat_max": 8.88,
+     "lat_n": 24,
+     "gap_avg": -5.36,
+     "gap_max": 16.73,
+     "gap_n": 93,
+     "drop_win": 6,
+     "drop_events": 1,
+     "drop_cum": 6,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 58,
+      "3": 33,
+      "4": 2
+     },
+     "out_ratio_avg": 2.4,
+     "out_fps_lowfps": 111.0,
+     "src_ema": 54.0,
+     "src_span_ms": 21.7,
+     "drop_lowfps": 6
+    },
+    {
+     "main": "[main] 渲染 47.3 fps -> 输出 平均 2.47x (117 fps), 等帧+拿图 0.0/呈现 5.9/栅栏 0.0 ms, 单帧 5.99 ms | 源窗口 23.4 ms (42.8 fps)",
+     "render_fps": 47.3,
+     "out_ratio": 2.47,
+     "out_fps": 117.0,
+     "acq_last": 0.0,
+     "present_last": 5.9,
+     "fence_last": 0.0,
+     "frame_ms": 5.99,
+     "src_ms": 23.4,
+     "src_fps": 42.8,
+     "npuin": 0.55,
+     "prevcopy": 0.0,
+     "epoch": 5.14,
+     "perf_total": 5.69,
+     "infer": 3.46,
+     "infer_max": 3.77,
+     "cb1wait": 1.22,
+     "presblk": 0.0,
+     "perf_n": 95,
+     "defer": 0,
+     "lat_avg": 5.53,
+     "lat_max": 14.86,
+     "lat_n": 56,
+     "gap_avg": -4.39,
+     "gap_max": 0.44,
+     "gap_n": 95,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 6,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 50,
+      "3": 45
+     },
+     "out_ratio_avg": 2.47,
+     "out_fps_lowfps": 117.0,
+     "src_ema": 42.8,
+     "src_span_ms": 21.2,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 45.1 fps -> 输出 平均 2.60x (117 fps), 等帧+拿图 0.0/呈现 6.4/栅栏 0.0 ms, 单帧 6.49 ms | 源窗口 24.1 ms (41.6 fps)",
+     "render_fps": 45.1,
+     "out_ratio": 2.6,
+     "out_fps": 117.0,
+     "acq_last": 0.0,
+     "present_last": 6.4,
+     "fence_last": 0.0,
+     "frame_ms": 6.49,
+     "src_ms": 24.1,
+     "src_fps": 41.6,
+     "npuin": 0.43,
+     "prevcopy": 0.0,
+     "epoch": 5.05,
+     "perf_total": 5.48,
+     "infer": 3.45,
+     "infer_max": 3.67,
+     "cb1wait": 1.33,
+     "presblk": 0.0,
+     "perf_n": 91,
+     "defer": 0,
+     "lat_avg": 4.4,
+     "lat_max": 7.32,
+     "lat_n": 20,
+     "gap_avg": -5.45,
+     "gap_max": 0.47,
+     "gap_n": 91,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 6,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 38,
+      "3": 51,
+      "4": 2
+     },
+     "out_ratio_avg": 2.6,
+     "out_fps_lowfps": 117.0,
+     "src_ema": 41.6,
+     "src_span_ms": 22.2,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 46.9 fps -> 输出 平均 2.52x (118 fps), 等帧+拿图 0.0/呈现 4.6/栅栏 0.0 ms, 单帧 4.66 ms | 源窗口 20.6 ms (48.6 fps)",
+     "render_fps": 46.9,
+     "out_ratio": 2.52,
+     "out_fps": 118.0,
+     "acq_last": 0.0,
+     "present_last": 4.6,
+     "fence_last": 0.0,
+     "frame_ms": 4.66,
+     "src_ms": 20.6,
+     "src_fps": 48.6,
+     "npuin": 0.49,
+     "prevcopy": 0.0,
+     "epoch": 5.22,
+     "perf_total": 5.72,
+     "infer": 3.48,
+     "infer_max": 3.76,
+     "cb1wait": 1.26,
+     "presblk": 0.0,
+     "perf_n": 94,
+     "defer": 0,
+     "lat_avg": 5.52,
+     "lat_max": 13.03,
+     "lat_n": 43,
+     "gap_avg": -4.98,
+     "gap_max": 0.47,
+     "gap_n": 94,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 6,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 45,
+      "3": 49
+     },
+     "out_ratio_avg": 2.52,
+     "out_fps_lowfps": 118.0,
+     "src_ema": 48.6,
+     "src_span_ms": 21.3,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 44.6 fps -> 输出 平均 2.63x (118 fps), 等帧+拿图 0.0/呈现 4.2/栅栏 0.0 ms, 单帧 4.32 ms | 源窗口 21.7 ms (46.1 fps)",
+     "render_fps": 44.6,
+     "out_ratio": 2.63,
+     "out_fps": 118.0,
+     "acq_last": 0.0,
+     "present_last": 4.2,
+     "fence_last": 0.0,
+     "frame_ms": 4.32,
+     "src_ms": 21.7,
+     "src_fps": 46.1,
+     "npuin": 0.44,
+     "prevcopy": 0.0,
+     "epoch": 5.89,
+     "perf_total": 6.33,
+     "infer": 3.45,
+     "infer_max": 3.7,
+     "cb1wait": 1.13,
+     "presblk": 0.0,
+     "perf_n": 90,
+     "defer": 0,
+     "lat_avg": 7.24,
+     "lat_max": 21.37,
+     "lat_n": 60,
+     "gap_avg": -4.4,
+     "gap_max": 8.59,
+     "gap_n": 90,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 6,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 36,
+      "3": 51,
+      "4": 3
+     },
+     "out_ratio_avg": 2.63,
+     "out_fps_lowfps": 118.0,
+     "src_ema": 46.1,
+     "src_span_ms": 22.4,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 48.3 fps -> 输出 平均 2.44x (118 fps), 等帧+拿图 0.0/呈现 6.6/栅栏 0.0 ms, 单帧 6.64 ms | 源窗口 19.4 ms (51.5 fps)",
+     "render_fps": 48.3,
+     "out_ratio": 2.44,
+     "out_fps": 118.0,
+     "acq_last": 0.0,
+     "present_last": 6.6,
+     "fence_last": 0.0,
+     "frame_ms": 6.64,
+     "src_ms": 19.4,
+     "src_fps": 51.5,
+     "npuin": 0.58,
+     "prevcopy": 0.0,
+     "epoch": 5.17,
+     "perf_total": 5.76,
+     "infer": 3.45,
+     "infer_max": 3.71,
+     "cb1wait": 1.33,
+     "presblk": 0.0,
+     "perf_n": 98,
+     "defer": 0,
+     "lat_avg": 5.25,
+     "lat_max": 8.81,
+     "lat_n": 48,
+     "gap_avg": -4.57,
+     "gap_max": 1.15,
+     "gap_n": 98,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 6,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 55,
+      "3": 43
+     },
+     "out_ratio_avg": 2.44,
+     "out_fps_lowfps": 118.0,
+     "src_ema": 51.5,
+     "src_span_ms": 20.7,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 44.3 fps -> 输出 平均 2.64x (117 fps), 等帧+拿图 3.9/呈现 8.4/栅栏 0.0 ms, 单帧 8.45 ms | 源窗口 22.3 ms (44.8 fps)",
+     "render_fps": 44.3,
+     "out_ratio": 2.64,
+     "out_fps": 117.0,
+     "acq_last": 3.9,
+     "present_last": 8.4,
+     "fence_last": 0.0,
+     "frame_ms": 8.45,
+     "src_ms": 22.3,
+     "src_fps": 44.8,
+     "npuin": 0.52,
+     "prevcopy": 0.0,
+     "epoch": 5.89,
+     "perf_total": 6.42,
+     "infer": 3.46,
+     "infer_max": 3.68,
+     "cb1wait": 1.22,
+     "presblk": 0.0,
+     "perf_n": 89,
+     "defer": 0,
+     "lat_avg": 7.57,
+     "lat_max": 25.33,
+     "lat_n": 42,
+     "gap_avg": -4.67,
+     "gap_max": 8.68,
+     "gap_n": 89,
+     "drop_win": 0,
+     "drop_events": 0,
+     "drop_cum": 6,
+     "drop_cum_events": 1,
+     "frames_hist": {
+      "2": 36,
+      "3": 49,
+      "4": 4
+     },
+     "out_ratio_avg": 2.64,
+     "out_fps_lowfps": 117.0,
+     "src_ema": 44.8,
+     "src_span_ms": 22.6,
+     "drop_lowfps": 0
+    },
+    {
+     "main": "[main] 渲染 44.6 fps -> 输出 平均 2.60x (116 fps), 等帧+拿图 0.0/呈现 6.1/栅栏 0.0 ms, 单帧 6.22 ms | 源窗口 26.2 ms (38.1 fps)",
+     "render_fps": 44.6,
+     "out_ratio": 2.6,
+     "out_fps": 116.0,
+     "acq_last": 0.0,
+     "present_last": 6.1,
+     "fence_last": 0.0,
+     "frame_ms": 6.22,
+     "src_ms": 26.2,
+     "src_fps": 38.1,
+     "npuin": 0.59,
+     "prevcopy": 0.02,
+     "epoch": 6.6,
+     "perf_total": 7.21,
+     "infer": 3.46,
+     "infer_max": 3.7,
+     "cb1wait": 1.23,
+     "presblk": 0.0,
+     "perf_n": 90,
+     "defer": 0,
+     "lat_avg": 9.28,
+     "lat_max": 25.35,
+     "lat_n": 56,
+     "gap_avg": -3.35,
+     "gap_max": 8.74,
+     "gap_n": 90,
+     "drop_win": 1,
+     "drop_events": 1,
+     "drop_cum": 7,
+     "drop_cum_events": 2,
+     "frames_hist": {
+      "2": 39,
+      "3": 48,
+      "4": 3
+     },
+     "out_ratio_avg": 2.6,
+     "out_fps_lowfps": 116.0,
+     "src_ema": 38.1,
+     "src_span_ms": 22.5,
+     "drop_lowfps": 1
+    }
+   ],
+   "summary": {
+    "steady_w2_w8": {
+     "lat_avg": {
+      "median": 5.53,
+      "min": 4.4,
+      "max": 9.28
+     },
+     "lat_max": {
+      "median": 14.86,
+      "min": 7.32,
+      "max": 25.35
+     },
+     "out_fps": {
+      "median": 117.0,
+      "min": 116.0,
+      "max": 118.0
+     },
+     "render_fps": {
+      "median": 45.1,
+      "min": 44.3,
+      "max": 48.3
+     },
+     "out_ratio": {
+      "median": 2.6,
+      "min": 2.44,
+      "max": 2.64
+     },
+     "src_fps": {
+      "median": 44.8,
+      "min": 38.1,
+      "max": 51.5
+     },
+     "src_ms": {
+      "median": 22.3,
+      "min": 19.4,
+      "max": 26.2
+     },
+     "infer": {
+      "median": 3.46,
+      "min": 3.45,
+      "max": 3.48
+     },
+     "infer_max": {
+      "median": 3.7,
+      "min": 3.67,
+      "max": 3.77
+     },
+     "cb1wait": {
+      "median": 1.23,
+      "min": 1.13,
+      "max": 1.33
+     },
+     "epoch": {
+      "median": 5.22,
+      "min": 5.05,
+      "max": 6.6
+     },
+     "npuin": {
+      "median": 0.52,
+      "min": 0.43,
+      "max": 0.59
+     },
+     "prevcopy": {
+      "median": 0.0,
+      "min": 0.0,
+      "max": 0.02
+     },
+     "perf_total": {
+      "median": 5.76,
+      "min": 5.48,
+      "max": 7.21
+     },
+     "gap_avg": {
+      "median": -4.57,
+      "min": -5.45,
+      "max": -3.35
+     },
+     "gap_max": {
+      "median": 1.15,
+      "min": 0.44,
+      "max": 8.74
+     },
+     "drop_win": {
+      "median": 0,
+      "min": 0,
+      "max": 1
+     },
+     "drop_cum": {
+      "median": 6,
+      "min": 6,
+      "max": 7
+     },
+     "drop_events": {
+      "median": 0,
+      "min": 0,
+      "max": 1
+     },
+     "drop_cum_events": {
+      "median": 1,
+      "min": 1,
+      "max": 2
+     },
+     "lat_n": {
+      "median": 48,
+      "min": 20,
+      "max": 60
+     },
+     "perf_n": {
+      "median": 91,
+      "min": 89,
+      "max": 98
+     },
+     "frame_ms": {
+      "median": 6.22,
+      "min": 4.32,
+      "max": 8.45
+     }
+    },
+    "last4_w5_w8": {
+     "lat_avg": {
+      "median": 7.41,
+      "min": 5.25,
+      "max": 9.28
+     },
+     "lat_max": {
+      "median": 23.35,
+      "min": 8.81,
+      "max": 25.35
+     },
+     "out_fps": {
+      "median": 117.5,
+      "min": 116.0,
+      "max": 118.0
+     },
+     "render_fps": {
+      "median": 44.6,
+      "min": 44.3,
+      "max": 48.3
+     },
+     "out_ratio": {
+      "median": 2.62,
+      "min": 2.44,
+      "max": 2.64
+     },
+     "src_fps": {
+      "median": 45.45,
+      "min": 38.1,
+      "max": 51.5
+     },
+     "src_ms": {
+      "median": 22.0,
+      "min": 19.4,
+      "max": 26.2
+     },
+     "infer": {
+      "median": 3.46,
+      "min": 3.45,
+      "max": 3.46
+     },
+     "infer_max": {
+      "median": 3.7,
+      "min": 3.68,
+      "max": 3.71
+     },
+     "cb1wait": {
+      "median": 1.23,
+      "min": 1.13,
+      "max": 1.33
+     },
+     "epoch": {
+      "median": 5.89,
+      "min": 5.17,
+      "max": 6.6
+     },
+     "npuin": {
+      "median": 0.55,
+      "min": 0.44,
+      "max": 0.59
+     },
+     "prevcopy": {
+      "median": 0.0,
+      "min": 0.0,
+      "max": 0.02
+     },
+     "perf_total": {
+      "median": 6.38,
+      "min": 5.76,
+      "max": 7.21
+     },
+     "gap_avg": {
+      "median": -4.49,
+      "min": -4.67,
+      "max": -3.35
+     },
+     "gap_max": {
+      "median": 8.63,
+      "min": 1.15,
+      "max": 8.74
+     },
+     "drop_win": {
+      "median": 0.0,
+      "min": 0,
+      "max": 1
+     },
+     "drop_cum": {
+      "median": 6.0,
+      "min": 6,
+      "max": 7
+     },
+     "drop_events": {
+      "median": 0.0,
+      "min": 0,
+      "max": 1
+     },
+     "drop_cum_events": {
+      "median": 1.0,
+      "min": 1,
+      "max": 2
+     },
+     "lat_n": {
+      "median": 52.0,
+      "min": 42,
+      "max": 60
+     },
+     "perf_n": {
+      "median": 90.0,
+      "min": 89,
+      "max": 98
+     },
+     "frame_ms": {
+      "median": 6.43,
+      "min": 4.32,
+      "max": 8.45
+     }
+    },
+    "all_w1_w8": {
+     "lat_avg": {
+      "median": 5.96,
+      "min": 4.4,
+      "max": 9.28
+     },
+     "lat_max": {
+      "median": 13.95,
+      "min": 7.32,
+      "max": 25.35
+     },
+     "out_fps": {
+      "median": 117.0,
+      "min": 111.0,
+      "max": 118.0
+     },
+     "render_fps": {
+      "median": 45.8,
+      "min": 44.3,
+      "max": 48.3
+     },
+     "out_ratio": {
+      "median": 2.56,
+      "min": 2.4,
+      "max": 2.64
+     },
+     "src_fps": {
+      "median": 45.45,
+      "min": 38.1,
+      "max": 54.0
+     },
+     "src_ms": {
+      "median": 22.0,
+      "min": 18.5,
+      "max": 26.2
+     },
+     "infer": {
+      "median": 3.46,
+      "min": 3.45,
+      "max": 3.48
+     },
+     "infer_max": {
+      "median": 3.71,
+      "min": 3.67,
+      "max": 3.77
+     },
+     "cb1wait": {
+      "median": 1.23,
+      "min": 1.12,
+      "max": 1.33
+     },
+     "epoch": {
+      "median": 5.24,
+      "min": 5.05,
+      "max": 6.6
+     },
+     "npuin": {
+      "median": 0.51,
+      "min": 0.43,
+      "max": 0.59
+     },
+     "prevcopy": {
+      "median": 0.0,
+      "min": 0.0,
+      "max": 0.02
+     },
+     "perf_total": {
+      "median": 5.74,
+      "min": 5.48,
+      "max": 7.21
+     },
+     "gap_avg": {
+      "median": -4.62,
+      "min": -5.45,
+      "max": -3.35
+     },
+     "gap_max": {
+      "median": 4.87,
+      "min": 0.44,
+      "max": 16.73
+     },
+     "drop_win": {
+      "median": 0.0,
+      "min": 0,
+      "max": 6
+     },
+     "drop_cum": {
+      "median": 6.0,
+      "min": 6,
+      "max": 7
+     },
+     "drop_events": {
+      "median": 0.0,
+      "min": 0,
+      "max": 1
+     },
+     "drop_cum_events": {
+      "median": 1.0,
+      "min": 1,
+      "max": 2
+     },
+     "lat_n": {
+      "median": 45.5,
+      "min": 20,
+      "max": 60
+     },
+     "perf_n": {
+      "median": 91.5,
+      "min": 89,
+      "max": 98
+     },
+     "frame_ms": {
+      "median": 6.36,
+      "min": 4.32,
+      "max": 8.45
+     }
+    }
+   },
+   "fake_telemetry": {
+    "telemetry_lines": 55,
+    "time_first": 0.01,
+    "time_last": 54.596,
+    "tick_hz_reported_last": 59.77,
+    "incremental_tick_hz_3_21s_median": 59.96,
+    "incremental_tick_hz_3_21s_min": 57.39,
+    "incremental_tick_hz_3_21s_max": 60.88
+   }
+  }
+ ],
+ "pooled_steady_14_windows": {
+  "lat_avg": {
+   "median": 5.63
+  },
+  "lat_max": {
+   "median": 14.79
+  },
+  "out_fps": {
+   "median": 117.0
+  },
+  "src_fps": {
+   "median": 46.0
+  },
+  "infer": {
+   "median": 3.45
+  },
+  "cb1wait": {
+   "median": 1.22
+  },
+  "epoch": {
+   "median": 5.2
+  },
+  "npuin": {
+   "median": 0.48
+  },
+  "out_ratio": {
+   "median": 2.56
+  },
+  "drain_win_total": 1,
+  "drain_events_total": 1,
+  "n_windows": 14,
+  "n_drop_windows": 1
+ }
+}

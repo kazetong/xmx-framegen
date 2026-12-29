@@ -1,0 +1,37 @@
+--- a/shaders/interp.frag
++++ b/shaders/interp.frag
+@@ -63,9 +63,8 @@
+   if (pc.pad == 2) {
+     // 网络输出图（112x64 网格）按全屏 uv 采样（硬件双线性放大）
+     vec2 uv = gl_FragCoord.xy / vec2(pc.width, pc.height);
+     vec4 fl = texture(uFlowRef, uv);    // xy = flow0(imgt→img0)，zw = flow1（全分辨率像素）
+-    vec4 mr = texture(uMaskRes, uv);    // x = mask，yzw = res
+     // [rife-gpu]/[rife-npu] XMX_FG_BACKEND=rife_gpu|rife_npu：RIFE 4.15 lite flow+mask → 全分辨率 warp。
+     //   GPU 档网格 288×160，NPU 档网格 128×256（H=128 W=256）。本分支不含任何网格常数：
+     //   flow 已是全分辨率像素单位（npuout 按 flow_nw_/flow_nh_ 乘了 src_w/NW、src_h/NH），
+     //   flow/mask 图本身是 NW×NH 的 RGBA16F → 下面的 uv 双线性采样自动按当前网格放大。
+@@ -74,9 +73,13 @@
+     //   t≠.5：flow0×2t、flow1×2(1−t)，mask logit + ln((1−t)/t)（A2 odds；网络永远喂 t=.5）。
+     if (pc.rife != 0) {
+       float tt = clamp(pc.t, 0.05, 0.95);
+       vec2 fk = vec2(clamp(tt * 2.0, 0.0, 4.0), clamp((1.0 - tt) * 2.0, 0.0, 4.0));
+-      float m = mr.x;
++      // [qpatch] RIFE 4.15 lite 的 mask 在 14-case t=.5 基准上没有信息量（与「哪个 warp 更准」
++      //   的逐像素相关性 ≈ 0）：常数先验 0.58*w0+0.42*w1 = 30.948 dB / Canny 6.418，
++      //   基线 mask blend = 30.231 / 6.882。见 QPATCH_EXP.md。改用常数 m0=0.58（不再读 mask 图，
++      //   省一次 uMaskRes 采样）；下面的 A2 odds 规则照旧把这个先验映射到 t≠.5。
++      float m = 0.58;
+       // [opt-audit] A2 mask odds reweight without log/exp:
+       // m' = odds'/(1+odds'), odds' = (m/(1-m))*((1-t)/t)
+       //    = m*(1-t) / (m*(1-t) + (1-m)*t)   (exact identity; denom >= min(t,1-t) >= 0.05)
+       m = (m * (1.0 - tt)) / (m * (1.0 - tt) + (1.0 - m) * tt);
+@@ -110,8 +113,9 @@
+       }
+       outColor = vec4(cmix, 1.0);
+       return;
+     }
++    vec4 mr = texture(uMaskRes, uv);    // x = mask，yzw = res（仅 IFRNet 分支用）
+     // 网络 embt 通道权重全 0（惰性）→ 输出永远等价于 t=0.5 的中间帧。
+     // 目标时间 t 的两向流从 t=0.5 的流场按匀速线性缩放：flow0(t)=flow0(.5)*2t，
+     // flow1(t)=flow1(.5)*2(1-t)。
+     float tt = clamp(pc.t, 0.05, 0.95);

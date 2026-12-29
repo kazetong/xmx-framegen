@@ -1,0 +1,79 @@
+--- a/shaders/interp.frag
++++ b/shaders/interp.frag
+@@ -36,6 +36,11 @@
+   int pad;   // 0=无XMX块匹配 1=XMX块匹配 2=IFRNet
+   int mean_cand;  // [XMX_MEANCAND] 1=小位移早退走均值候选（默认 1；=0 回旧 cur 早退）
+   int rife;  // [rife-gpu] 1=XMX_FG_BACKEND=rife_gpu：pad==2 走 RIFE flow+mask 纯 mask blend（无 res/A1/A3）
++  // [ui-ghost] rife 分支的静态高频 UI 守卫（XMX_RIFE_UI_GUARD=1 才生效；默认 0=关）
++  int ui_guard;
++  float ui_thr;   // max|cur(p)-prev(p)| 上限（帧差）
++  float ui_hf;    // cur 的 4 邻域 max-abs 梯度下限（高频门）
++  float ui_wd;    // 两向 warp 色差 max|w0-w1| 下限（流量不可信门）
+   // 画质 A1–A3 已固化在下面的 pad==2 分支里（A5 mask_sharp 从未启用，已删除）。
+ } pc;
+ 
+@@ -77,7 +82,28 @@
+       m = 1.0 / (1.0 + exp(-lg));
+       vec3 w0 = texture(uPrev, (gl_FragCoord.xy + fl.xy * fk.x) * vec2(pc.inv_width, pc.inv_height)).rgb;
+       vec3 w1 = texture(uCur, (gl_FragCoord.xy + fl.zw * fk.y) * vec2(pc.inv_width, pc.inv_height)).rgb;
+-      outColor = vec4(clamp(m * w0 + (1.0 - m) * w1, 0.0, 1.0), 1.0);
++      vec3 cmix = clamp(m * w0 + (1.0 - m) * w1, 0.0, 1.0);
++      // [ui-ghost] 静态高频 UI 守卫（默认关，XMX_RIFE_UI_GUARD=1 开）：
++      //   与 IFRNet 的 A3 不同，这里只守同时满足三条的像素：
++      //   (1) 同位帧差很小（max-abs <= ui_thr）：两帧同位几乎一样，多半是静止叠加层；
++      //   (2) 4 邻域高频 >= ui_hf：有文字/描边级细节（平滑区不动，避免扫掉旋转/缩放的混叠纹理）；
++      //   (3) 网络给出的两向 warp 颜色互相打架 max|w0-w1| >= ui_wd：该处 flow 不可信。
++      //   命中 → 直接输出 cur（不经过 mask/odds blend）。见 UI_GHOST.md 的消融数字。
++      if (pc.ui_guard != 0) {
++        vec3 prevHere = texelFetch(uPrev, clamp(p, ivec2(0), maxp), 0).rgb;
++        float d3 = max(max(abs(cur.r - prevHere.r), abs(cur.g - prevHere.g)), abs(cur.b - prevHere.b));
++        if (d3 <= pc.ui_thr) {
++          float hf = 0.0;
++          ivec2 q;
++          q = clamp(p + ivec2( 1,  0), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++          q = clamp(p + ivec2(-1,  0), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++          q = clamp(p + ivec2( 0,  1), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++          q = clamp(p + ivec2( 0, -1), ivec2(0), maxp); { vec3 c1 = texelFetch(uCur, q, 0).rgb; hf = max(hf, max(max(abs(cur.r - c1.r), abs(cur.g - c1.g)), abs(cur.b - c1.b))); }
++          float wd = max(max(abs(w0.r - w1.r), abs(w0.g - w1.g)), abs(w0.b - w1.b));
++          if (hf >= pc.ui_hf && wd >= pc.ui_wd) cmix = cur;
++        }
++      }
++      outColor = vec4(cmix, 1.0);
+       return;
+     }
+     // 网络 embt 通道权重全 0（惰性）→ 输出永远等价于 t=0.5 的中间帧。
+--- a/src/vk_renderer.h
++++ b/src/vk_renderer.h
+@@ -32,6 +32,12 @@
+   int32_t pad;
+   int32_t mean_cand; // [XMX_MEANCAND] 1=小位移早退走同位置时间均值候选（默认 1；=0 回旧 cur 早退）
+   int32_t rife;      // [rife-gpu] 1=XMX_FG_BACKEND=rife_gpu：pad==2 走 RIFE flow+mask 纯 mask blend（无 A1/A3/res）
++  // [ui-ghost] rife 分支的「静态高频 UI 守卫」（XMX_RIFE_UI_GUARD，默认 0=关，只影响 rife 分支）：
++  //   max|cur(p)-prev(p)|<=ui_thr && 4 邻域高频>=ui_hf && |w0-w1|>=ui_wd  →  out=cur(p)
++  int32_t ui_guard;
++  float ui_thr;      // max-abs 帧差阈值（0..1，默认 0.012）
++  float ui_hf;       // 4 邻域 max-abs 梯度阈值（默认 0.30）
++  float ui_wd;       // 两向 warp 颜色不一致阈值 max|w0-w1|（默认 0.015）
+   // 画质 A1–A3（抗振铃 clamp / mask odds 按 t 重加权 / 静态早退）已固化在 interp.frag 里。
+   // net_t（shader 从未读取）与 A5 mask_sharp 已删除。
+ };
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -2749,6 +2749,17 @@
+   static const bool mean_cand_on = EnvFlag("XMX_MEANCAND", true);
+   pc.mean_cand = mean_cand_on ? 1 : 0;
+   pc.rife = ifnet_rife_ ? 1 : 0;  // [rife-gpu] pad==2 合成分支：纯 mask blend（跳过 A1/A3/res）
++  // [ui-ghost] rife 分支的静态高频 UI 守卫（见 interp.frag / UI_GHOST.md）。默认关（0）。
++  // 仿真 14-case + 合成静态 HUD：thr .012 / hf .30 / wd .015 → 无 UI 30.231→30.208 dB（−0.023，噪声级），
++  // 全 HUD 25.628→27.701 dB / UI 区 21.10→26.39 dB；textlight 28.243→29.151 dB / UI 18.12→23.30 dB。
++  static const bool ui_guard_on = EnvFlag("XMX_RIFE_UI_GUARD", false);
++  static const float ui_thr = static_cast<float>(EnvDouble("XMX_RIFE_UI_THR", 0.012));
++  static const float ui_hf = static_cast<float>(EnvDouble("XMX_RIFE_UI_HF", 0.30));
++  static const float ui_wd = static_cast<float>(EnvDouble("XMX_RIFE_UI_WD", 0.015));
++  pc.ui_guard = ui_guard_on ? 1 : 0;
++  pc.ui_thr = ui_thr;
++  pc.ui_hf = ui_hf;
++  pc.ui_wd = ui_wd;
+   return pc;
+ }
+ 

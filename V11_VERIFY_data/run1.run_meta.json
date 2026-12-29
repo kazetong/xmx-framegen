@@ -1,0 +1,34 @@
+﻿{
+    "startedAt":  "2026-12-20 14:07:55.389",
+    "beforeLines":  178215,
+    "beforeBytes":  22186922,
+    "cfgHashBefore":  "2CCBA0B361C81D89FAA56F6DF01E0B95B66EBF07B33210502F7DDCDF02866EDF",
+    "cfgBefore":  "# xmx-framegen \r\nfg=1\nstats=1\r\nmult=2\r\nxmx=1\r\nifnet=1\r\nnpu=1\r\nlayered=1\r\nwda=1\r\nhide=0\r\ncopy=1\r\nmutex=1\r\nplaincopy=0\r\ncapture=wgc\r\ndiag=0\r\nbench=0\r\npresent=fifo\r\nlag=1\nauto=1\r\nwindow=StellarBlade\r\n",
+    "exeHashBefore":  "949B5E6A79907C75156D9564D07EDC3175B181583EF4F466CEFB15CFA615B0C2",
+    "exeSizeBefore":  1560163,
+    "lnkTarget":  "C:\\Users\\xiaozheng\\AppData\\Local\\xmx-framegen\\xmx_framegen.exe",
+    "lnkWorkDir":  "C:\\Users\\xiaozheng\\AppData\\Local\\xmx-framegen",
+    "fakePid":  31328,
+    "hwnd":  4722946,
+    "tHwnd":  "14:07:56.878",
+    "fgBeforeLaunch":  4722946,
+    "fgIsFake":  true,
+    "tLaunch":  "14:07:59.605",
+    "xmxPid":  33024,
+    "latCountAtStop":  8,
+    "fakeExitedNaturally":  false,
+    "afterLines":  178373,
+    "afterBytes":  22205871,
+    "cfgHashAfter":  "2CCBA0B361C81D89FAA56F6DF01E0B95B66EBF07B33210502F7DDCDF02866EDF",
+    "cfgAfter":  "# xmx-framegen \r\nfg=1\nstats=1\r\nmult=2\r\nxmx=1\r\nifnet=1\r\nnpu=1\r\nlayered=1\r\nwda=1\r\nhide=0\r\ncopy=1\r\nmutex=1\r\nplaincopy=0\r\ncapture=wgc\r\ndiag=0\r\nbench=0\r\npresent=fifo\r\nlag=1\nauto=1\r\nwindow=StellarBlade\r\n",
+    "cfgSame":  true,
+    "exeHashAfter":  "949B5E6A79907C75156D9564D07EDC3175B181583EF4F466CEFB15CFA615B0C2",
+    "exeSizeAfter":  1560163,
+    "xmxRemaining":  [
+
+                     ],
+    "fakeRemaining":  [
+
+                      ],
+    "finishedAt":  "2026-12-20 14:08:38.822"
+}

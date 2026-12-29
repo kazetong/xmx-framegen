@@ -1,0 +1,1570 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -308,20 +308,16 @@
+ static bool g_layered = true;
+ static bool g_wda = true;
+ static bool g_hide_overlay = false;
+-// [present-opt] 覆盖层窗口样式（环境变量；v9 默认 alpha=255 不透明）。
+-//   XMX_OVERLAY_ALPHA=N      layered 窗口 alpha（v9 默认 255；254=旧 v8 行为）
+-//   XMX_OVERLAY_NOREDIR=1    追加 WS_EX_NOREDIRECTIONBITMAP (0x00200000)
+-//   XMX_OVERLAY_DWM=bitmask  1=DWMWA_TRANSITIONS_FORCEDISABLED 2=DWMWA_EXCLUDED_FROM_PEEK
+-//                            4=DWMWA_DISALLOW_PEEK
+-// 依据 OPT_PRESENT.md：alpha 255 → DWM 不再每帧全屏 blend（DWM GPU 7.1–7.7% → 1.7–1.9%），
+-// WGC CreateForWindow 采集不受影响（抓的是游戏自己窗口的内容），点击穿透/命中自检不变。
+-static int EnvIntDef(const char* name, int def) {
+-  const char* e = std::getenv(name);
+-  return (e && *e) ? std::atoi(e) : def;
+-}
++// [opt-pacing] 低帧保护滞回阈值（固定）：源 EMA < LO 直通 1x，>= HI 恢复。
++static constexpr double kGuardLo = 15.0;
++static constexpr double kGuardHi = 18.5;
++// [present-opt] 覆盖层窗口样式：v9 默认 alpha=255 不透明（DWM 不再每帧全屏 blend，
++// OPT_PRESENT.md：DWM GPU 7.1–7.7% → 1.7–1.9%）；WGC 采集不受影响，点击穿透/命中自检不变。
++//   XMX_OVERLAY_ALPHA=254   回滚旧 v8 行为（仅此一个回滚开关；按值解析）
++// NOREDIR / DWM 窗口属性（实测无差）已删除。
+ static bool g_skip_copy = false;
+ static bool g_skip_mutex = false;
+-static bool g_plain_copy = false;  // 0 = 不用分层窗口（测试合成开销用）
++static bool g_plain_copy = false;  // DDA 调试：copy 目标写 plain_tex_ 而不是共享纹理
+ static bool g_capture_wgc = false;    // true = Windows Graphics Capture 窗口级采集
+ static int g_present = 0;             // 0=FIFO 1=IMMEDIATE 2=MAILBOX
+ static bool g_diag = false;           // diag=1：只采集不渲染/不呈现（隔离诊断）
+@@ -525,9 +521,8 @@
+ 
+   // 关键：WS_EX_LAYERED + WS_EX_TRANSPARENT 才会让系统整体跳过命中测试（跨进程有效）。
+   // 仅靠 WM_NCHITTEST 返回 HTTRANSPARENT 只在同线程窗口间生效，管不到游戏进程。
+-  const DWORD noredir = EnvIntDef("XMX_OVERLAY_NOREDIR", 0) ? 0x00200000u : 0u;
+   const DWORD ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT |
+-                   (g_layered ? WS_EX_LAYERED : 0) | noredir;
++                   (g_layered ? WS_EX_LAYERED : 0);
+   HWND hwnd = CreateWindowExW(ex, wc.lpszClassName, L"xmx-framegen overlay", WS_POPUP,
+                               rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, nullptr,
+                               nullptr, wc.hInstance, nullptr);
+@@ -541,7 +536,7 @@
+   // （1.7–1.9%）。WGC CreateForWindow 下采集不受影响（旧注释「alpha 255 → 采不到新帧」不成立；
+   // 见 OPT_PRESENT.md §0.2），点击穿透（WS_EX_LAYERED|WS_EX_TRANSPARENT）不变。
+   // 回退旧行为：XMX_OVERLAY_ALPHA=254。
+-  int overlay_alpha = EnvIntDef("XMX_OVERLAY_ALPHA", 255);
++  int overlay_alpha = EnvInt("XMX_OVERLAY_ALPHA", 255);
+   if (overlay_alpha < 1) overlay_alpha = 1;
+   if (overlay_alpha > 255) overlay_alpha = 255;
+   if (g_layered && !SetLayeredWindowAttributes(hwnd, 0, static_cast<BYTE>(overlay_alpha), LWA_ALPHA)) {
+@@ -551,14 +546,7 @@
+   // 必须先 ShowWindow：WDA_EXCLUDEFROMCAPTURE 只对已显示的顶层窗口生效
+   ShowWindow(hwnd, g_hide_overlay ? SW_HIDE : SW_SHOWNOACTIVATE);
+ 
+-  {
+-    const int m = EnvIntDef("XMX_OVERLAY_DWM", 0);
+-    if (m & 1) { BOOL on = TRUE; DwmSetWindowAttribute(hwnd, 3, &on, sizeof(on)); }   // TRANSITIONS_FORCEDISABLED
+-    if (m & 2) { BOOL on = TRUE; DwmSetWindowAttribute(hwnd, 12, &on, sizeof(on)); }  // EXCLUDED_FROM_PEEK
+-    if (m & 4) { BOOL on = TRUE; DwmSetWindowAttribute(hwnd, 13, &on, sizeof(on)); }  // DISALLOW_PEEK
+-    Logf("[overlay] 窗口样式: layered=%d alpha=%d noredir=%lu dwm_mask=%d", (int)g_layered,
+-         overlay_alpha, (unsigned long)noredir, m);
+-  }
++  Logf("[overlay] 窗口样式: layered=%d alpha=%d", (int)g_layered, overlay_alpha);
+ 
+   // 关键：把自己排除在屏幕捕获之外，否则 Desktop Duplication 会拍到自己 -> 无限反馈
+   if (g_wda && !SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
+@@ -851,40 +839,21 @@
+        g_force_mult > 0 ? "手动" : "自适应(刷新率/源帧率)");
+ 
+   // ---- [opt-pacing] 帧节奏开关（环境变量；默认即推荐值）----
+-  //   XMX_T_REAL=0             t_step 退回旧 EMA 路径（默认 1：用本对真实源帧时间戳差）
+-  //   XMX_FPS_GUARD=0          关低帧保护（默认 1）
+-  //   XMX_FPS_GUARD_LO/HI      源 EMA < lo 直通 1x；>= hi 恢复（默认 15 / 18.5 fps）
++  //   XMX_FPS_GUARD=0          关低帧保护（默认 1；源 EMA < 15 → 直通 1x，>= 18.5 恢复）
+   //   XMX_FPS_GUARD_FORCE=1/0  强制直通 / 强制关（A/B 验证直通路径用）
+-  //   XMX_SWAP_IMAGES=N        vk_renderer 读取（默认 8；4/5/6 可 A/B）
+-  //   XMX_T_MODE=0|1|2|3       [view-motion] t 策略：0=旧 t=D/dt；1=末端对齐 t=1-D/dt（2x）；
+-  //                            2=均分 0.5；3=等速 t=1-D/T̄（T̄=RenderPair 对间隔 EMA）→ v9 默认 3
++  //   XMX_T_MODE=0|3           [view-motion] t 策略：0=旧 t=D/dt（A/B）；3=等速 t=1-D/T̄（默认）
++  // 阈值（LO/HI）与真实时间戳已固化；SWAP_IMAGES 已删。
+   struct PacingOpts {
+-    bool t_real = true;
+     bool guard = true;
+-    double guard_lo = 15.0;
+-    double guard_hi = 18.5;
+     int guard_force = -1;
+     int t_mode = 3;
+   } pacing;
+   {
+-    auto env_i = [](const char* n, int d) {
+-      const char* e = std::getenv(n);
+-      return (e && *e) ? std::atoi(e) : d;
+-    };
+-    auto env_d = [](const char* n, double d) {
+-      const char* e = std::getenv(n);
+-      return (e && *e) ? std::atof(e) : d;
+-    };
+-    pacing.t_real = env_i("XMX_T_REAL", 1) != 0;
+-    pacing.guard = env_i("XMX_FPS_GUARD", 1) != 0;
+-    pacing.guard_lo = env_d("XMX_FPS_GUARD_LO", 15.0);
+-    pacing.guard_hi = env_d("XMX_FPS_GUARD_HI", 18.5);
+-    pacing.guard_force = env_i("XMX_FPS_GUARD_FORCE", -1);
+-    pacing.t_mode = env_i("XMX_T_MODE", 3);
+-    const char* sw = std::getenv("XMX_SWAP_IMAGES");
+-    Logf("[pacing] t_real=%d t_mode=%d 低帧保护=%d (lo=%.1f hi=%.1f fps, force=%d) | XMX_SWAP_IMAGES=%s",
+-         pacing.t_real ? 1 : 0, pacing.t_mode, pacing.guard ? 1 : 0, pacing.guard_lo, pacing.guard_hi,
+-         pacing.guard_force, (sw && *sw) ? sw : "默认(8)");
++    pacing.guard = EnvFlag("XMX_FPS_GUARD", true);
++    pacing.guard_force = EnvInt("XMX_FPS_GUARD_FORCE", -1);
++    pacing.t_mode = EnvInt("XMX_T_MODE", 3) == 0 ? 0 : 3;  // 只留 0（旧）与 3（默认）
++    Logf("[pacing] t_mode=%d 低帧保护=%d (lo=%.1f hi=%.1f fps, force=%d)", pacing.t_mode,
++         pacing.guard ? 1 : 0, kGuardLo, kGuardHi, pacing.guard_force);
+   }
+   renderer.set_t_mode(pacing.t_mode);
+   if (g_bench) {
+@@ -927,17 +896,12 @@
+   uint32_t lat_n = 0;
+   // [opt-p0] 源帧时间戳按槽快照（Grab 成功时记；pair r 的 src_ts 随 RenderPair 进 pending，Finish 直接用）
+   INT64 frame_src_ts[Capture::kSlots] = {};
+-  // [opt-pacing] 低帧保护滞回状态 + 真实源间隔 / t 误差窗口统计
++  // [opt-pacing] 低帧保护滞回状态 + 真实源间隔窗口统计
+   bool lowfps_guard_on = false;
+   uint32_t guard_sw_on = 0, guard_sw_off = 0;
+   uint32_t guard_win_pairs = 0;
+   INT64 last_rendered_src_ts = 0;  // 上一对渲染的 cur 源帧时间戳（算真实源间隔 / prev 槽校验）
+   int last_rendered_slot = -1;
+-  std::vector<double> win_dt_ms;
+-  std::vector<double> win_old_t_err;
+-  double win_ema_ms_sum = 0.0, win_tstep_sum = 0.0;
+-  double win_timing_ms_sum = 0.0;  // [view-motion] 本窗实际传给 set_timing 的间隔和（mode3=T̄）
+-  uint32_t win_tn = 0, win_tfallback = 0;
+   double ema_pair_ms = 0.0, last_pair_wall = 0.0;  // [view-motion] RenderPair 调用间隔 EMA（mode 3 等速 t 用）
+   // [opt-p0] [grab] gap（源帧时间戳→Grab 完成）窗口统计 + drain 计数基准
+   double grab_gap_sum = 0.0, grab_gap_max = 0.0, grab_gap_min = 0.0;
+@@ -950,14 +914,23 @@
+ 
+   auto update_stats = [&](double src_fps) {
+     std::wstring t;
+-    wchar_t buf[256];
++    wchar_t buf[512];
+     if (!g_fg_on) {
+       t = L"xmx-framegen  OFF\n(Ctrl+Alt+F 开启; 1-4 切倍率; Q 退出)";
+     } else {
++      // NPU 模式下这三项的真实含义：npuin | prevcopy | epoch（不再是 光流|XMX|合成）。
++      wchar_t perf[128];
++      if (renderer.ifnet_npu()) {
++        swprintf_s(perf, L"npuin %.2f  prevcopy %.2f  epoch %.2f ms\n", last_flow, last_refine,
++                   last_render);
++      } else {
++        swprintf_s(perf, L"光流 %.2f  XMX %.2f  合成 %.2f ms\n", last_flow, last_refine,
++                   last_render);
++      }
+       swprintf_s(buf, L"xmx-framegen  ON   倍率 %ux   %ls%s%s   lag %d\n"
+                       L"采集 %.1f fps  ->  输出 %.0f fps\n"
+                       L"源窗口 %.1f ms (%.1f fps)   源帧累积 %u\n"
+-                      L"光流 %.2f  XMX %.2f  合成 %.2f ms\n"
++                      L"%ls"
+                       L"等完成 %.1f  等栅栏 %.1f  渲染 %.1f  采集 %.2f ms\n"
+                       L"本窗 无帧 %llu / 掉帧 %llu\n"
+                       L"热键 Ctrl+Alt: F 插帧  S 监控  1-4 倍率  0 复位  Q 退出",
+@@ -965,8 +938,8 @@
+                 capture.zero_copy() ? L"(零拷贝)" : L"",
+                 renderer.ifnet_active() ? L" IFRNet" : L"", g_lag, src_fps,
+                 src_fps * last_frames, capture.source_frame_ms(), capture.source_fps(),
+-                capture.last_accumulated_frames(), last_flow, last_refine, last_render, disp_copy,
+-                disp_fence, disp_render, disp_grab, (unsigned long long)disp_nf,
++                capture.last_accumulated_frames(), perf, disp_copy, disp_fence, disp_render,
++                disp_grab, (unsigned long long)disp_nf,
+                 (unsigned long long)disp_to);
+       t = buf;
+     }
+@@ -1117,11 +1090,6 @@
+     guard_win_pairs = 0;
+     last_rendered_src_ts = 0;
+     last_rendered_slot = -1;
+-    win_dt_ms.clear();
+-    win_old_t_err.clear();
+-    win_ema_ms_sum = win_tstep_sum = 0.0;
+-    win_timing_ms_sum = 0.0;
+-    win_tn = win_tfallback = 0;
+     ema_pair_ms = 0.0;
+     last_pair_wall = 0.0;
+     grab_gap_sum = grab_gap_max = grab_gap_min = 0.0;
+@@ -1355,16 +1323,16 @@
+       } else {
+         const double sfps_now = capture.source_fps();
+         if (sfps_now > 1.0) {
+-          if (!lowfps_guard_on && sfps_now < pacing.guard_lo) {
++          if (!lowfps_guard_on && sfps_now < kGuardLo) {
+             lowfps_guard_on = true;
+             ++guard_sw_on;
+             Logf("[guard] 低帧保护 开启：源 EMA %.1f fps < %.1f → 直通 1x（不插帧/NPU）",
+-                 sfps_now, pacing.guard_lo);
+-          } else if (lowfps_guard_on && sfps_now >= pacing.guard_hi) {
++                 sfps_now, kGuardLo);
++          } else if (lowfps_guard_on && sfps_now >= kGuardHi) {
+             lowfps_guard_on = false;
+             ++guard_sw_off;
+             Logf("[guard] 低帧保护 关闭：源 EMA %.1f fps >= %.1f → 恢复 %ux 插帧", sfps_now,
+-                 pacing.guard_hi, frames);
++                 kGuardHi, frames);
+           }
+           guard_now = lowfps_guard_on;
+         }
+@@ -1375,7 +1343,7 @@
+       // [opt-pacing] t_step 用本对 uPrev→uCur 两帧的真实 WGC SystemRelativeTime 差（不是 EMA）：
+       //   t_step = display_interval / 真实源间隔（120Hz 2x 35fps→≈0.284；60Hz→≈0.57）。
+       //   只接受 [8, 80] ms；且要求上一对渲染的就是 prev 槽（防丢帧/resize 后拿错 prev 的 st）。
+-      //   异常 → 回退 EMA（旧行为）；XMX_T_REAL=0 全程 EMA（A/B）；guard 直通时 frames=1 不用 t。
++      //   异常 → 回退 EMA（旧行为）；guard 直通时 frames=1 不用 t。
+       double real_dt_ms = 0.0;
+       {
+         const int prev_slot = (static_cast<int>(r) + Capture::kSlots - 1) % Capture::kSlots;
+@@ -1388,8 +1356,7 @@
+       const double ema_src_ms = capture.source_frame_ms() > 1.0
+                                     ? capture.source_frame_ms()
+                                     : ema_dt * 1000.0;
+-      const bool use_real = pacing.t_real && frames > 1 && real_dt_ms > 0.0;
+-      const double src_ms_used = use_real ? real_dt_ms : ema_src_ms;
++      const double src_ms_used = (frames > 1 && real_dt_ms > 0.0) ? real_dt_ms : ema_src_ms;
+       // [view-motion] t_mode=3（等速）：t = 1 - D/对间隔；对间隔用「RenderPair 调用间隔 EMA」
+       //   而不是本对 dt —— 同一 t 让 prev→synth 与 synth→cur 两步速度相等（dt=33/50 时不再
+       //   先慢后猛跳）。无 drain 稳态 T̄≈dt≈16.7 → t=.5（与 v8 行为重合）。
+@@ -1405,26 +1372,6 @@
+       }
+       const double timing_ms =
+           (pacing.t_mode == 3 && ema_pair_ms > 1.0) ? ema_pair_ms : src_ms_used;
+-      {
+-        const double disp_ms = 1000.0 / double(display_hz);
+-        if (frames > 1) {
+-          ++win_tn;
+-          win_ema_ms_sum += ema_src_ms;
+-          // 实际生效的 t0（首个合成帧的时间位置；2x 时 = t_step）：
+-          //   mode1/3 的 2x：t0 = 1 − D/T（T=本对 dt 或 T̄）；其它 = D/T（旧公式）。
+-          const double step_eff = ((pacing.t_mode == 1 || pacing.t_mode == 3) && frames == 2)
+-                                      ? std::clamp(1.0 - disp_ms / timing_ms, 0.05, 0.95)
+-                                      : disp_ms / timing_ms;
+-          win_tstep_sum += step_eff;
+-          win_timing_ms_sum += timing_ms;
+-          if (real_dt_ms > 0.0) {
+-            win_dt_ms.push_back(real_dt_ms);
+-            win_old_t_err.push_back(std::fabs(ema_src_ms / real_dt_ms - 1.0) * 100.0);
+-          } else {
+-            ++win_tfallback;
+-          }
+-        }
+-      }
+       renderer.set_timing(static_cast<float>(timing_ms), 1000.0f / static_cast<float>(display_hz));
+ 
+       if (capture.zero_copy()) {
+@@ -1453,7 +1400,7 @@
+         } else {
+           // [lat] 修口径：用「本次 RenderPair 真正 Finish 的那一对」在 Start 时快照的源帧时间戳
+           // （NpuPendingPair.src_ts → FinishOneNpuPair 设 last_npu_finished_src_ts_）。
+-          // 不再用 Finish 后的 frame_tex[fslot] 去反查 capture.wgc_src_time()（纹理下标可被复用/覆盖）。
++          // 不用 Finish 后的 frame_tex[fslot] 去反查池纹理时间戳（下标可被复用/覆盖）。
+           // WGC=SystemRelativeTime；DDA=LastPresentTime（同基 QPC 100ns，仅作对照/冒烟）。
+           // 非 async/无 Finish 时 last_npu_finished_src_ts()==0 → 不记样本（同旧行为）。
+           const INT64 st = renderer.last_npu_finished_src_ts();
+@@ -1491,46 +1438,68 @@
+       const double now = NowSeconds();
+       const double t2s0 = now;
+       if (now - fps_t0 >= 2.0) {
++        const bool verbose = LogVerbose();
+         const double fps = fps_count / (now - fps_t0);
+-        Logf("[main] 渲染 %.1f fps -> 输出 %ux (%.0f fps), 等帧+拿图 %.1f/呈现 %.1f/栅栏 %.1f ms, 单帧 %.2f ms",
++        // ---- 默认摘要（5 行/2s）：[main] 渲染、[perf]、[lat]、[grab]、[pace] ----
++        // XMX_LOG_VERBOSE=1 恢复逐项明细：[capture]/[ddastat]/[capture2]、[grab]/[pace] 全量、
++        // [guard]、[fence]/[loop2]、[ifnet-npu]/[npu-async] 分段。
++        Logf("[main] 渲染 %.1f fps -> 输出 %ux (%.0f fps), 等帧+拿图 %.1f/呈现 %.1f/栅栏 %.1f ms, 单帧 %.2f ms | 源窗口 %.1f ms (%.1f fps)",
+              fps, frames, fps * frames, renderer.last_acquire_ms(), renderer.last_present_ms(),
+-             renderer.last_wait_ms(), renderer.last_gpu_ms());
++             renderer.last_wait_ms(), renderer.last_gpu_ms(), capture.source_frame_ms(),
++             capture.source_fps());
+         {
+           const uint64_t a = capture.grab_attempts();
+           const uint64_t g = capture.grab_frames();
+           const double cw = capture.copy_wait_ms();
+-          Logf("[capture] 轮询 %llu 次 / 新帧 %llu / 源帧累积 %u / 等 D3D11 拷贝 %.1f ms / 源窗口 %.1f ms (%.1f fps)",
+-               (unsigned long long)(a - lastAttempts), (unsigned long long)(g - lastGrabbed),
+-               capture.last_accumulated_frames(), cw - lastCopyWait, capture.source_frame_ms(),
+-               capture.source_fps());
+-          {
+-            const uint64_t raw = capture.grab_new_frames();
+-            Logf("[ddastat] DDA 新画面 %llu 次/2s（被消费 %llu 次）/ 累计平均 AccumulatedFrames %.2f",
+-                 (unsigned long long)(raw - lastRawNew), (unsigned long long)(g - lastGrabbed),
+-                 capture.accum_frames_avg());
+-            lastRawNew = raw;
++          const uint64_t raw = capture.grab_new_frames();
++          const uint64_t to = capture.grab_timeouts();
++          const uint64_t nf = capture.grab_no_frame();
++          if (verbose) {
++            Logf("[capture] 轮询 %llu 次 / 新帧 %llu / 源帧累积 %u / 等 %s %.1f ms / 源窗口 %.1f ms (%.1f fps)",
++                 (unsigned long long)(a - lastAttempts), (unsigned long long)(g - lastGrabbed),
++                 capture.last_accumulated_frames(), g_capture_wgc ? "D3D12 fence" : "D3D11 拷贝",
++                 cw - lastCopyWait, capture.source_frame_ms(), capture.source_fps());
++            if (!g_capture_wgc) {
++              Logf("[ddastat] DDA 新画面 %llu 次/2s（被消费 %llu 次）/ 累计平均 AccumulatedFrames %.2f",
++                   (unsigned long long)(raw - lastRawNew), (unsigned long long)(g - lastGrabbed),
++                   capture.accum_frames_avg());
++              Logf("[capture2] timeout %llu 次 / 无新帧(no-frame) %llu 次",
++                   (unsigned long long)(to - lastTimeouts),
++                   (unsigned long long)(nf - lastNoFrame));
++            }
+           }
+-          {
+-            const uint64_t t = capture.grab_timeouts();
+-            const uint64_t n = capture.grab_no_frame();
+-            Logf("[capture2] timeout %llu 次 / 仅光标 %llu 次",
+-                 (unsigned long long)(t - lastTimeouts), (unsigned long long)(n - lastNoFrame));
+-            disp_to = t - lastTimeouts;
+-            disp_nf = n - lastNoFrame;
+-            lastTimeouts = t;
+-            lastNoFrame = n;
+-          }
++          disp_to = to - lastTimeouts;
++          disp_nf = nf - lastNoFrame;
+           lastAttempts = a;
+           lastGrabbed = g;
+           lastCopyWait = cw;
+-        }
++          lastRawNew = raw;
++          lastTimeouts = to;
++          lastNoFrame = nf;
++        }
++        // [perf] NPU 路径的真实含义：npuin（GPU 采样+桥）| prevcopy（prev 拷贝）| epoch（CPU 墙钟）。
++        // 默认把 NPU 每窗统计（infer / CB1wait / presblk）并进同一行；verbose 另行分段。
+         float fms = 0, rms = 0, pms = 0;
+-        if (renderer.pass_times(&fms, &rms, &pms)) {
++        const bool have_pt = renderer.pass_times(&fms, &rms, &pms);
++        Renderer::NpuStats ns;
++        const bool have_ns = renderer.take_npu_stats(&ns);
++        if (have_pt) {
+           last_flow = fms;
+           last_refine = rms;
+           last_render = pms;
+-          Logf("[perf] 光流 %.2f ms | XMX %.2f ms | 合成 %.2f ms | 合计 %.2f ms", fms, rms, pms,
+-               fms + rms + pms);
++          if (renderer.ifnet_npu()) {
++            if (have_ns) {
++              Logf("[perf] npuin %.2f | prevcopy %.2f | epoch %.2f ms | 合计 %.2f ms | NPU infer %.2f (max %.2f) / CB1wait %.2f / presblk %.2f (n=%u, defer=%d)",
++                   fms, rms, pms, fms + rms + pms, ns.infer_ms, ns.infer_max_ms, ns.cb1_wait_ms,
++                   ns.presblk_ms, ns.n, ns.defer ? 1 : 0);
++            } else {
++              Logf("[perf] npuin %.2f | prevcopy %.2f | epoch %.2f ms | 合计 %.2f ms", fms, rms, pms,
++                   fms + rms + pms);
++            }
++          } else {
++            Logf("[perf] 光流 %.2f ms | XMX %.2f ms | 合成 %.2f ms | 合计 %.2f ms", fms, rms, pms,
++                 fms + rms + pms);
++          }
+         }
+         if (lat_n > 0) {
+           Logf("[lat] 源帧→present 平均 %.2f ms / 最大 %.2f ms (n=%u；WGC SystemRelativeTime / DDA LastPresentTime → RenderPair 返回)",
+@@ -1545,95 +1514,87 @@
+           const uint64_t dropped = capture.drain_dropped();
+           const uint64_t events = capture.drain_events();
+           if (grab_gap_n > 0 || dropped != lastDrainDropped || events != lastDrainEvents) {
+-            Logf("[grab] gap avg %.2f ms / max %.2f ms / min %.2f ms (n=%u) | drain 窗内丢 %llu 帧/%llu 次 | 累计丢 %llu 帧 / 累计 %llu 次 / 单次最多 %u / 额外轮询 %llu / 触顶 %llu",
+-                 grab_gap_n ? grab_gap_sum / double(grab_gap_n) : 0.0, grab_gap_max, grab_gap_min,
+-                 grab_gap_n, (unsigned long long)(dropped - lastDrainDropped),
+-                 (unsigned long long)(events - lastDrainEvents), (unsigned long long)dropped,
+-                 (unsigned long long)events, capture.drain_max_dropped(),
+-                 (unsigned long long)capture.drain_polls(),
+-                 (unsigned long long)capture.drain_capped());
++            if (verbose) {
++              Logf("[grab] gap avg %.2f ms / max %.2f ms / min %.2f ms (n=%u) | drain 窗内丢 %llu 帧/%llu 次 | 累计丢 %llu 帧 / 累计 %llu 次 / 单次最多 %u / 额外轮询 %llu / 触顶 %llu",
++                   grab_gap_n ? grab_gap_sum / double(grab_gap_n) : 0.0, grab_gap_max, grab_gap_min,
++                   grab_gap_n, (unsigned long long)(dropped - lastDrainDropped),
++                   (unsigned long long)(events - lastDrainEvents), (unsigned long long)dropped,
++                   (unsigned long long)events, capture.drain_max_dropped(),
++                   (unsigned long long)capture.drain_polls(),
++                   (unsigned long long)capture.drain_capped());
++            } else {
++              Logf("[grab] gap avg %.2f / max %.2f ms (n=%u) | drain 窗内丢 %llu 帧/%llu 次 | 累计丢 %llu 帧/%llu 次",
++                   grab_gap_n ? grab_gap_sum / double(grab_gap_n) : 0.0, grab_gap_max, grab_gap_n,
++                   (unsigned long long)(dropped - lastDrainDropped),
++                   (unsigned long long)(events - lastDrainEvents), (unsigned long long)dropped,
++                   (unsigned long long)events);
++            }
+             grab_gap_sum = grab_gap_max = grab_gap_min = 0.0;
+             grab_gap_n = 0;
+             lastDrainDropped = dropped;
+             lastDrainEvents = events;
+           }
+         }
+-        // [opt-p0] [pace] present 间隔直方图（每次 vkQueuePresentKHR 的 QPC 起始时刻差）+ 调用阻塞
+-        {
+-          Renderer::PresentPaceStats ps;
+-          if (renderer.take_present_pace(&ps)) {
+-            Logf("[pace] present 间隔 ms: <4:%u 4-10:%u 10-20:%u 20-40:%u >40:%u | avg %.2f / p50 %.2f / p90 %.2f / max %.2f | >12ms %u/%u | 调用阻塞 avg %.2f / max %.2f ms (n=%u) | 等图 avg %.2f / max %.2f ms (n=%u)",
+-                 ps.hist[0], ps.hist[1], ps.hist[2], ps.hist[3], ps.hist[4], ps.avg_ms, ps.p50_ms,
+-                 ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.blk_avg_ms, ps.blk_max_ms, ps.blk_n,
+-                 ps.acq_avg_ms, ps.acq_max_ms, ps.acq_n);
+-          }
+-        }
+-        // [opt-pacing] t 来源：真实源间隔（本对两帧 st 差）/ EMA 误差 / 回退计数
+-        if (win_tn > 0) {
+-          double dt_avg = 0.0, dt_p50 = 0.0, ema_avg = 0.0, step_avg = 0.0;
+-          double od_avg = 0.0, od_p95 = 0.0, od_max = 0.0;
+-          if (!win_dt_ms.empty()) {
+-            std::vector<double> sd = win_dt_ms;
+-            std::sort(sd.begin(), sd.end());
+-            double s = 0.0;
+-            for (double v : sd) s += v;
+-            dt_avg = s / double(sd.size());
+-            dt_p50 = sd[(sd.size() - 1) / 2];
+-            std::vector<double> se = win_old_t_err;
+-            std::sort(se.begin(), se.end());
+-            double s2 = 0.0;
+-            for (double v : se) s2 += v;
+-            od_avg = s2 / double(se.size());
+-            od_p95 = se[std::min(se.size() - 1, se.size() * 95 / 100)];
+-            od_max = se.back();
+-          }
+-          ema_avg = win_ema_ms_sum / double(win_tn);
+-          step_avg = win_tstep_sum / double(win_tn);
+-          Logf("[pace] t: 真实源间隔 p50 %.1f / avg %.1f ms (n=%zu) | EMA %.1f ms | T̄ avg %.1f ms | t_step avg %.3f | 旧EMA|err| avg %.1f%% p95 %.1f%% max %.1f%% | 回退 %u/%u (t_real=%d t_mode=%d T_ema=%.1fms frames=%u)",
+-               dt_p50, dt_avg, win_dt_ms.size(), ema_avg,
+-               win_tn ? win_timing_ms_sum / double(win_tn) : 0.0, step_avg, od_avg, od_p95, od_max,
+-               win_tfallback, win_tn, pacing.t_real ? 1 : 0, pacing.t_mode, ema_pair_ms, frames);
+-        }
+-        // [opt-pacing] 低帧保护：状态 / 本窗直通对数 / 累计切换次数
+-        Logf("[guard] 低帧保护=%s 状态=%s | 本窗直通 %u/%u 对 | 源 EMA %.1f fps (lo=%.1f hi=%.1f) | 切换 on=%u off=%u",
+-             pacing.guard ? "on" : "off", lowfps_guard_on ? "触发" : "正常", guard_win_pairs,
+-             fps_count, capture.source_fps(), pacing.guard_lo, pacing.guard_hi, guard_sw_on,
+-             guard_sw_off);
++        // [opt7] main-loop 归因（每 2s 窗各段合计）；默认只把 other 并入 [pace] 一行。
++        double loopOtherMs = 0.0;
+         if (loopCount > 0) {
+           const double n = double(loopCount);
+           disp_fence = float(sumFence * 1000.0 / n);
+           disp_copy = float(sumCopy * 1000.0 / n);
+           disp_render = float(sumRender * 1000.0 / n);
+           disp_grab = float(sumGrab * 1000.0 / n);
+-          Logf("[loop] 迭代 %u 次，每轮平均：等栅栏 %.2f / 等拷贝 %.2f / 渲染 %.2f / 采集 %.2f ms",
+-               loopCount, sumFence * 1000.0 / n, sumCopy * 1000.0 / n, sumRender * 1000.0 / n,
+-               sumGrab * 1000.0 / n);
+-          Logf("[fence] 抓前(等槽c) %.1f ms x%u 次 / 渲前(等槽r) %.1f ms x%u 次",
+-               sumFenceGrab * 1000.0, nFenceGrab, sumFenceRender * 1000.0, nFenceRender);
+-          {
+-            // [opt7] main-loop 归因：每 2s 窗的迭代总时长 → 各段合计
+-            const double totMs = sumIter * 1000.0;
+-            const double accMs = (sumFence + sumCopy + sumRender + sumGrab + sumSleep1 + sumRel +
+-                                  sumSpin + sumZ + sumStat + sumPeek + sum2s) * 1000.0;
+-            Logf("[loop2] %.0fms/2s = render %.0f + grab %.0f + sleep1 %.0f + rel %.0f + spin %.0f + z %.0f + stat %.0f + peek %.0f + 2s %.0f + other %.0f",
+-                 totMs, sumRender * 1000.0, sumGrab * 1000.0, sumSleep1 * 1000.0, sumRel * 1000.0,
+-                 sumSpin * 1000.0, sumZ * 1000.0, sumStat * 1000.0, sumPeek * 1000.0,
+-                 sum2s * 1000.0, totMs - accMs);
+-            sumSleep1 = sumRel = sumSpin = sumZ = sumStat = sumPeek = sum2s = sumIter = 0.0;
++          const double totMs = sumIter * 1000.0;
++          const double accMs = (sumFence + sumCopy + sumRender + sumGrab + sumSleep1 + sumRel +
++                                sumSpin + sumZ + sumStat + sumPeek + sum2s) * 1000.0;
++          loopOtherMs = totMs - accMs;
++          if (verbose) {
++            Logf("[fence] 抓前(等槽c) %.1f ms x%u 次 / 渲前(等槽r) %.1f ms x%u 次",
++                 sumFenceGrab * 1000.0, nFenceGrab, sumFenceRender * 1000.0, nFenceRender);
++            Logf("[loop2] 迭代 %u 次，%.0fms/2s = render %.0f + grab %.0f + sleep1 %.0f + rel %.0f + spin %.0f + z %.0f + stat %.0f + peek %.0f + 2s %.0f + other %.0f",
++                 loopCount, totMs, sumRender * 1000.0, sumGrab * 1000.0, sumSleep1 * 1000.0,
++                 sumRel * 1000.0, sumSpin * 1000.0, sumZ * 1000.0, sumStat * 1000.0,
++                 sumPeek * 1000.0, sum2s * 1000.0, loopOtherMs);
+           }
++          sumSleep1 = sumRel = sumSpin = sumZ = sumStat = sumPeek = sum2s = sumIter = 0.0;
+           sumFence = sumCopy = sumRender = sumGrab = 0.0;
+           sumFenceGrab = sumFenceRender = 0.0;
+           nFenceGrab = nFenceRender = 0;
+           loopCount = 0;
+         }
++        // [opt-p0] [pace] present 间隔直方图（每次 vkQueuePresentKHR 的 QPC 起始时刻差）+ 调用阻塞。
++        // 默认 1 行摘要（含 loop other）；verbose 保留全量直方图/样本数。
++        {
++          Renderer::PresentPaceStats ps;
++          if (renderer.take_present_pace(&ps)) {
++            if (verbose) {
++              Logf("[pace] present 间隔 ms: <4:%u 4-10:%u 10-20:%u 20-40:%u >40:%u | avg %.2f / p50 %.2f / p90 %.2f / max %.2f | >12ms %u/%u | 调用阻塞 avg %.2f / max %.2f ms (n=%u) | 等图 avg %.2f / max %.2f ms (n=%u)",
++                   ps.hist[0], ps.hist[1], ps.hist[2], ps.hist[3], ps.hist[4], ps.avg_ms, ps.p50_ms,
++                   ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.blk_avg_ms, ps.blk_max_ms, ps.blk_n,
++                   ps.acq_avg_ms, ps.acq_max_ms, ps.acq_n);
++            } else {
++              Logf("[pace] present 间隔 p50 %.2f / p90 %.2f / max %.2f ms | >12ms %u/%u | 阻塞 avg %.2f / max %.2f | 等图 avg %.2f / max %.2f | loop other %.0f ms",
++                   ps.p50_ms, ps.p90_ms, ps.max_ms, ps.over12, ps.n, ps.blk_avg_ms,
++                   ps.blk_max_ms, ps.acq_avg_ms, ps.acq_max_ms, loopOtherMs);
++            }
++          }
++        }
++        if (verbose) {
++          // [opt-pacing] 低帧保护：状态 / 本窗直通对数 / 累计切换次数
++          Logf("[guard] 低帧保护=%s 状态=%s | 本窗直通 %u/%u 对 | 源 EMA %.1f fps (lo=%.1f hi=%.1f) | 切换 on=%u off=%u",
++               pacing.guard ? "on" : "off", lowfps_guard_on ? "触发" : "正常", guard_win_pairs,
++               fps_count, capture.source_fps(), kGuardLo, kGuardHi, guard_sw_on, guard_sw_off);
++          // NPU 分段（等价于旧版每 30 对的 [ifnet-npu] / [npu-async] 两行，这里每 2s 一窗）
++          if (have_ns) {
++            Logf("[ifnet-npu] 推理 avg %.2f ms (n=%u, max %.2f) | CB1 wait avg %.2f ms（提交→wait %.1f ms, depth=%d）",
++                 ns.infer_ms, ns.n, ns.infer_max_ms, ns.cb1_wait_ms, ns.cb1_age_ms, ns.depth);
++            Logf("[npu-async] epoch %.2f = CB1wait %.2f + copy %.2f + start %.2f + inferwait %.2f + outcopy %.2f + 其它(CB2录/acquire/present录/submit) %.2f | 并行 presblk %.2f | defer=%d",
++                 ns.epoch_ms, ns.cb1_wait_ms, ns.copy_ms, ns.start_ms, ns.inferwait_ms, ns.outcopy_ms,
++                 ns.other_ms, ns.presblk_ms, ns.defer ? 1 : 0);
++          }
++        }
+         fps_t0 = now;
+         fps_count = 0;
+         guard_win_pairs = 0;
+-        win_dt_ms.clear();
+-        win_old_t_err.clear();
+-        win_ema_ms_sum = win_tstep_sum = 0.0;
+-        win_timing_ms_sum = 0.0;
+-        win_tn = win_tfallback = 0;
+       }
+       sum2s += NowSeconds() - t2s0;
+     } else if (pending[r]) {
+@@ -1676,17 +1637,16 @@
+         const int wh = static_cast<int>(wr.bottom - wr.top);
+         // 最小化/隐藏时只看位置（把 overlay 跟到最小化矩形），不按假尺寸重建
+         const bool usable = targetWindowUsable() && ww > 0 && wh > 0;
+-        // ① 窗口可见尺寸 vs 采集尺寸不一致（无边框切换/缩放）；② WGC 真送来不同尺寸的帧
+-        // （wgc_capture 的 size_changed_）→ 走同一个 rebuild_for_resize。
++        // 窗口可见尺寸 vs 采集尺寸不一致（无边框切换/缩放）→ rebuild_for_resize。
++        // （WGC 帧尺寸变化由主循环开头的 capture.size_changed() 检查处理，这里不再重复判断。）
+         const bool geomMismatch = usable && (ww != static_cast<int>(capture.width()) ||
+                                              wh != static_cast<int>(capture.height()));
+-        const bool flagChanged = usable && capture.size_changed();
+         const bool retryBlocked =
+             usable && ww == lastRebuildWrW && wh == lastRebuildWrH && sameWrRebuilds >= 2;
+-        if ((geomMismatch || flagChanged) && !retryBlocked) {
++        if (geomMismatch && !retryBlocked) {
+           // 拖动窗口时尺寸连续变化 → 限频（至少隔 1.5s，重建完成后重新计时）再重建
+           if (zNow - lastResizeT > 1.5) {
+-            if (!rebuild_for_resize(flagChanged ? "WGC 帧尺寸变化" : "窗口尺寸变化")) break;
++            if (!rebuild_for_resize("窗口尺寸变化")) break;
+           }
+         } else if (wr.left != cur.left || wr.top != cur.top) {
+           SetWindowPos(hwnd, HWND_TOPMOST, wr.left, wr.top, static_cast<int>(capture.width()),
+--- a/src/vk_renderer.cpp
++++ b/src/vk_renderer.cpp
+@@ -142,85 +142,8 @@
+     /* 33 dec1_rb4 */ 0, /* 34 dec1_rb5 */ 4, /* 35 dec1_up */ 3,
+ };
+ 
+-// 解析调参环境变量（每次进程只解析一次）：
+-//   XMX_SPLITK 未设置     → kSplitKDefault
+-//   XMX_SPLITK=off / 0    → 全关（A/B 对照用）
+-//   XMX_SPLITK=all=N      → 所有层 S=N（仍受 segs>=S*8 / buffer 容量约束）
+-//   XMX_SPLITK=s0,s1,...  → 按 36 层顺序给前 N 层的 S；没列出的层沿用 kSplitKDefault
+-const uint8_t* splitk_table() {
+-  static uint8_t table[36];
+-  static bool ready = false;
+-  if (ready) return table;
+-  ready = true;
+-  for (int i = 0; i < 36; ++i) table[i] = kSplitKDefault[i];
+-  const char* e = std::getenv("XMX_SPLITK");
+-  if (!e || !*e) return table;
+-  auto clampS = [](int v) -> uint8_t {
+-    if (v < 0) v = 0;
+-    if (v > 16) v = 16;
+-    return (uint8_t)v;
+-  };
+-  if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+-    std::memset(table, 0, sizeof(table));
+-  } else if (std::strncmp(e, "all=", 4) == 0) {
+-    const uint8_t s = clampS(std::atoi(e + 4));
+-    for (int i = 0; i < 36; ++i) table[i] = s;
+-  } else {
+-    const char* p = e;
+-    for (int i = 0; i < 36 && *p; ++i) {
+-      table[i] = clampS(std::atoi(p));
+-      p = std::strchr(p, ',');
+-      if (!p) break;
+-      ++p;
+-    }
+-  }
+-  return table;
+-}
+-
+-// ---- 画质 A 档开关（A10）：进程内只读一次环境变量，零热路径开销 ----
+-// 默认 = A1(抗振铃 clamp) + A2(mask 按 t 重加权) + A3(静态/零流早退) 全开，A5(mask 对比拉伸) 关。
+-//   XMX_IFNET_RINGCLAMP=0|off     关 A1
+-//   XMX_IFNET_MASK_REWEIGHT=0|off 关 A2
+-//   XMX_IFNET_STATIC=0|off        关 A3
+-//   XMX_IFNET_MASK_SHARP=<k>      A5：logit' = k*logit（k>0 才开；建议 1.5 / 2.0；默认 0=关）
+-// 结果写进 PushConstants.qflags / mask_sharp，由 interp.frag 的 pad==2 分支读取。
+-struct QualityOpts {
+-  uint32_t flags;
+-  float mask_sharp;
+-};
+-constexpr uint32_t kQqRingClamp = 1u;      // A1
+-constexpr uint32_t kQqMaskReweight = 2u;   // A2
+-constexpr uint32_t kQqStaticExit = 4u;     // A3
+-constexpr uint32_t kQqMaskSharp = 8u;      // A5
+-
+-bool quality_env_on(const char* name) {
+-  const char* e = std::getenv(name);
+-  if (!e || !*e) return true;  // 默认开
+-  return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
+-           std::strcmp(e, "false") == 0);
+-}
+-
+-const QualityOpts& quality_opts() {
+-  static const QualityOpts o = [] {
+-    QualityOpts q{};
+-    if (quality_env_on("XMX_IFNET_RINGCLAMP")) q.flags |= kQqRingClamp;
+-    if (quality_env_on("XMX_IFNET_MASK_REWEIGHT")) q.flags |= kQqMaskReweight;
+-    if (quality_env_on("XMX_IFNET_STATIC")) q.flags |= kQqStaticExit;
+-    if (const char* e = std::getenv("XMX_IFNET_MASK_SHARP")) {
+-      const float k = std::strtof(e, nullptr);
+-      if (k > 0.0f) {
+-        q.flags |= kQqMaskSharp;
+-        q.mask_sharp = k;
+-      }
+-    }
+-    Logf("[quality] A1 ringclamp=%d A2 mask_reweight=%d A3 static_exit=%d A5 mask_sharp=%.2f%s",
+-         (q.flags & kQqRingClamp) ? 1 : 0, (q.flags & kQqMaskReweight) ? 1 : 0,
+-         (q.flags & kQqStaticExit) ? 1 : 0, (q.flags & kQqMaskSharp) ? q.mask_sharp : 0.0f,
+-         (q.flags == (kQqRingClamp | kQqMaskReweight | kQqStaticExit)) ? "（默认）" : "");
+-    return q;
+-  }();
+-  return o;
+-}
++// 画质 A 档（A1 抗振铃 clamp + A2 mask 按 t 重加权 + A3 静态/零流早退）已固化在
++// shaders/interp.frag 的 pad==2 分支里；A5 mask 对比拉伸从未启用，已删除。
+ 
+ }  // namespace
+ 
+@@ -512,18 +435,9 @@
+   // 一次要连续呈现两帧（真实 + 合成），尽量多留几张，减少 present 排队阻塞
+   img_count = std::max(img_count, 8u);
+   if (caps.maxImageCount > 0) img_count = std::min(img_count, caps.maxImageCount);
+-  // [opt-pacing] 交换链图数可调：XMX_SWAP_IMAGES=4/5/6/7/8（默认 8 = 旧行为）。
+-  //   FIFO 队列里最多排 img_count 张 = img_count 个 refresh；图太多会 bufferbloat
+-  //   （8 张 × 8.33ms ≈ 67ms）。图少 → 队列浅，但 present 阻塞会转到 acquire 上（见 [pace]）。
+-  int swap_env = 0;
+-  if (const char* e = std::getenv("XMX_SWAP_IMAGES")) swap_env = std::atoi(e);
+-  if (swap_env > 0) {
+-    img_count = static_cast<uint32_t>(swap_env);
+-    img_count = std::max(img_count, caps.minImageCount);
+-    if (caps.maxImageCount > 0) img_count = std::min(img_count, caps.maxImageCount);
+-  }
+-  Logf("[vk] swapchain 图片数=%u (min=%u max=%u%s)", img_count, caps.minImageCount,
+-       caps.maxImageCount, swap_env > 0 ? "，XMX_SWAP_IMAGES" : "");
++  // 固定 8 张（OPT_PACING：4/5/6/8 实测无差别，交换链张数不再可调）。
++  Logf("[vk] swapchain 图片数=%u (min=%u max=%u)", img_count, caps.minImageCount,
++       caps.maxImageCount);
+ 
+   VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+   ci.surface = surface_;
+@@ -1010,13 +924,12 @@
+     bool ok = true;
+     for (uint32_t s = 0; s < kSlots && ok; ++s) {
+       // 张量池：device-local 优先（无需 CPU 写）
+-      // （TRANSFER_SRC：bench 结束后 XMX_DUMP_TENSOR 数值 A/B 导出用，不影响热路径）
+       if (ifnet_gpu_ && !mkbuf(VkDeviceSize(T.total) * 2,
+-                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                  &ifnet_tensor_buf_[s], &ifnet_tensor_mem_[s])) {
+         if (ifnet_gpu_ && !mkbuf(VkDeviceSize(T.total) * 2,
+-                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0,
++                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0,
+                    &ifnet_tensor_buf_[s], &ifnet_tensor_mem_[s]))
+           ok = false;
+       }
+@@ -1516,39 +1429,26 @@
+   // NPU 异步流水线深度：在途 pending 槽不能撞上"采集槽 c = r + lag"（要求 depth <= 10 - lag），
+   // 也不能触发 main 的 rel_n>=4 强制回收（要求 depth <= 4）。默认取 3 → 一对的 CB1 提交后
+   // 隔 2 次 RenderPair 才被 wait（≈ 2 对时间 slack，避免同步等刚提交的 fence）。
+-  // 调参：XMX_NPU_DEPTH=1..4（1=退回同步 MVP 路径）；XMX_NPU_SYNC=1 强制同步。
++  // 调参：XMX_NPU_DEPTH=2..4（默认 3）。NPU 只走异步流水线（同步 MVP 已删除）。
+   {
+     const int lag = std::clamp(capture_lag_, 1, 8);
+-    int d = std::min(3, 10 - lag);
+-    if (d < 1) d = 1;
+-    if (const char* e = std::getenv("XMX_NPU_DEPTH")) {
+-      const int v = std::atoi(e);
+-      if (v >= 1 && v <= 4) d = std::min(v, std::max(1, 10 - lag));
+-    }
++    const int max_d = std::max(2, 10 - lag);
++    int d = std::clamp(std::min(3, 10 - lag), 2, 4);
++    if (const int v = EnvInt("XMX_NPU_DEPTH", 0); v >= 2 && v <= 4) d = std::min(v, max_d);
+     npu_async_depth_ = d;
+-    npu_async_ = ifnet_npu_ && d >= 2 && !std::getenv("XMX_NPU_SYNC");
+-    // OPT_NPU_ASYNC 开关：XMX_NPU_ASYNC_INFER=0 → 旧同步 Infer（连同 per-slot BindOut）+ 立即
+-    // present（v8 行为，A/B 对照）；XMX_NPU_DEFER_PRESENT=0 → 保留异步 infer 但不延迟 present。
+-    // [v9] 延迟 present 的**默认**随 present 模式变：FIFO 下 present 阻塞 5–7ms，延迟到下一对
+-    //   infer 窗口里重叠仍有收益（v9 实测 epoch 1.2 vs 4.0ms、lat 54/69 vs 57/85）；immediate/
+-    //   mailbox 下 present 阻塞只剩 ~0.9ms，延迟不再提升 fps，只白加 1 对（~17ms）显示延迟
+-    //   → 默认关（实测 58.7/59.0 vs 59.1/58.5 fps，同一量级）。env 可双向覆盖。
+-    auto env_flag = [](const char* name, bool defv) {
+-      const char* e = std::getenv(name);
+-      if (!e || !*e) return defv;
+-      return std::atoi(e) != 0;
+-    };
+-    npu_async_infer_ = npu_async_ && env_flag("XMX_NPU_ASYNC_INFER", true);
+-    npu_defer_present_ =
+-        npu_async_infer_ && env_flag("XMX_NPU_DEFER_PRESENT", present_mode_ == 0);
++    // 延迟 present 的**默认**随 present 模式变：FIFO 下 present 阻塞 5–7ms，延迟到下一对
++    // infer 窗口里重叠有收益；immediate/mailbox 下只白加 1 对（~17ms）显示延迟 → 默认关。
++    // XMX_NPU_DEFER_PRESENT=1/0 可双向覆盖。
++    npu_defer_present_ = EnvFlag("XMX_NPU_DEFER_PRESENT", present_mode_ == 0);
+     if (ifnet_npu_) {
+-      Logf("[ifnet-npu] 异步流水线: %s（depth=%d, lag=%d%s）",
+-           npu_async_ ? "开启" : "关闭→同步 MVP 路径", npu_async_depth_, capture_lag_,
+-           std::getenv("XMX_NPU_SYNC") ? ", XMX_NPU_SYNC" : "");
+-      Logf("[ifnet-npu] OPT_NPU_ASYNC: async_infer=%d, defer_present=%d（defer 默认: FIFO=1/非FIFO=0；XMX_NPU_ASYNC_INFER / XMX_NPU_DEFER_PRESENT 可覆盖）",
+-           npu_async_infer_ ? 1 : 0, npu_defer_present_ ? 1 : 0);
+-    }
+-  }
++      Logf("[ifnet-npu] 异步流水线: 开启（depth=%d, lag=%d）", npu_async_depth_, capture_lag_);
++      Logf("[ifnet-npu] async: defer_present=%d（默认: FIFO=1/非FIFO=0；XMX_NPU_DEFER_PRESENT 可覆盖）",
++           npu_defer_present_ ? 1 : 0);
++    }
++  }
++
++  // 画质 A1–A3 已固化开启（A5 已删）。
++  Logf("[quality] A1 ringclamp=1 A2 mask_reweight=1 A3 static_exit=1（固定开启）");
+ 
+   ready_ = true;
+   Logf("[vk] 初始化完成");
+@@ -1713,7 +1613,7 @@
+                          ? (((((W * H) & 31) == 0) && ((L.Cin & 3) == 0)) ? (int)L.Cin / 4
+                                                                           : (int)L.Cin)
+                          : (9 * (int)L.Cin + 15) / 16;
+-    int S = (layerIdx < 36) ? (int)splitk_table()[layerIdx] : 0;
++    int S = (layerIdx < 36) ? (int)kSplitKDefault[layerIdx] : 0;
+     if (S < 2 || segs < S * 8 || !ifnet_split_pipeline_ ||
+         (uint64_t)S * uint64_t(npix) * uint64_t(L.Cout) > uint64_t(kSplitKMaxFloats)) {
+       S = 1;
+@@ -2129,24 +2029,6 @@
+   }
+ }
+ 
+-// NPU 同步推理 + 失败退化 + dump（旧路径 / XMX_NPU_ASYNC_INFER=0 对照用）；返回 last_infer_ms
+-double Renderer::NpuInferAndDump(uint32_t slot) {
+-  const float* in0 = static_cast<const float*>(ifnet_npu_in_map_[slot]);
+-  const float* in1 = in0 + kIfnetNpuInFloats;
+-  float* out4 = static_cast<float*>(ifnet_npu_out_map_[slot]);
+-  const bool ok = ifnet_npu_impl_.Infer(in0, in1, out4);
+-  const double npu_inf_ms = ifnet_npu_impl_.last_infer_ms();
+-  if (!ok) {
+-    static int npu_fail_logs = 0;
+-    if ((npu_fail_logs++ % 60) == 0)
+-      Logf("[ifnet-npu] 推理失败: %s → 本帧退化输出当前帧（out4 清零: flow=0 mask=0 res=0）",
+-           ifnet_npu_impl_.last_error());
+-    std::memset(out4, 0, sizeof(float) * size_t(kIfnetNpuOutFloats));
+-  }
+-  DumpNpuPairOnce(in0, out4);
+-  return npu_inf_ms;
+-}
+-
+ // 该槽上一次 present 的 CB 必须已完成才能复用（DDA 路径靠这里；零拷贝 main 已 TryRetirePresent）
+ void Renderer::WaitPresentSlot(uint32_t slot) {
+   if (present_pending_[slot]) {
+@@ -2170,33 +2052,20 @@
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+ }
+ 
+-// 合成帧 t 步长：源帧间隔未知时退回均分（= 旧行为）
++// 合成帧 t 步长：2x 等速（t=1−D/T̄）由 main 用 XMX_T_MODE=3 传 T̄；其余（mode 0、3x/4x）D/T。
++// （t_mode 1/2 的末端对齐/均分实验分支已删除。）
+ float Renderer::FrameTimeStep(uint32_t frames) const {
+-  // [view-motion] XMX_T_MODE：1=末端对齐（合成帧贴近 cur，t_i = 1-(frames-i)*D/dt；
+-  //   2x 时 t=1-D/dt，dt=16.7→.5, 33.3→.75, 50→.83）；2=均分 i/frames；3=等速（t=1-D/T̄，
+-  //   main 把 T̄=RenderPair 对间隔 EMA 当 src_interval 传进来）；默认旧 D/dt。
+   const bool have = src_interval_ms_ > 1.0f && display_interval_ms_ > 0.1f;
+-  if (t_mode_ == 2) return 1.0f / float(frames);
+-  if ((t_mode_ == 1 || t_mode_ == 3) && have) {
+-    // 只对 2x 做末端对齐/等速（3x/4x 的旧 D/dt 假设源间隔≈display 间隔，语义本就不同）
+-    if (frames == 2) {
+-      return std::clamp(1.0f - display_interval_ms_ / src_interval_ms_, 0.05f, 0.95f);
+-    }
+-  }
+-  return (src_interval_ms_ > 1.0f && display_interval_ms_ > 0.1f)
+-             ? display_interval_ms_ / src_interval_ms_
+-             : 1.0f / float(frames);
+-}
+-
+-// [view-motion] present CB 的 t 基值。
+-// v9 修正（opt8 的代数 bug）：opt8 原文 FrameTimeStep 返回 1−D/T，而 SynthTBase 又返回
+-//   1−frames·D/T → RecordPresentCommands 的 t0 = t_base + t_step = 2−3D/T；40–50fps 源时
+-//   = 0.9–1.25，被 clamp 到 0.95（≈当前帧），并不是文档声称的 t=1−D/T。
+-//   等速/末端对齐的 2x 只需 t0 = 1−D/T，因此这里取 t_base = 0（t0 = t_step = 1−D/T）。
+-//   3x/4x 不走此分支（t_base 仍 = synth_t_base_，FrameTimeStep 仍 = D/T，= 旧行为）。
++  if (t_mode_ == 3 && frames == 2 && have) {
++    return std::clamp(1.0f - display_interval_ms_ / src_interval_ms_, 0.05f, 0.95f);
++  }
++  return have ? display_interval_ms_ / src_interval_ms_ : 1.0f / float(frames);
++}
++
++// [view-motion] present CB 的 t 基值：等速 2x 取 t_base = 0（t0 = t_step = 1−D/T̄）；
++// 3x/4x 与 mode 0 仍 = synth_t_base_（FrameTimeStep = D/T）。
+ float Renderer::SynthTBase(uint32_t frames) const {
+-  if ((t_mode_ == 1 || t_mode_ == 3) && frames == 2 && src_interval_ms_ > 1.0f &&
+-      display_interval_ms_ > 0.1f) {
++  if (t_mode_ == 3 && frames == 2 && src_interval_ms_ > 1.0f && display_interval_ms_ > 0.1f) {
+     return 0.0f;
+   }
+   return synth_t_base_;
+@@ -2211,9 +2080,6 @@
+   pc.inv_width = 1.0f / static_cast<float>(width_);
+   pc.inv_height = 1.0f / static_cast<float>(height_);
+   pc.flow_div = static_cast<int32_t>(kFlowDiv);
+-  const QualityOpts& q = quality_opts();
+-  pc.qflags = static_cast<int32_t>(q.flags);
+-  pc.mask_sharp = q.mask_sharp;
+   return pc;
+ }
+ 
+@@ -2222,7 +2088,7 @@
+ // 同步 MVP：RenderPair 里 submit CB1 → vkWaitForFences 立刻等它。CB1 在队列里排在上一对
+ //   CB2/present CB 之后；GPU 被游戏占满时这一等就是 20–44 ms（infer 只有 3.1 ms）→ 20–30 对/s。
+ //
+-// 异步设计（depth=3，XMX_NPU_DEPTH=1..4 可调；1 或 XMX_NPU_SYNC=1 退回同步 MVP 路径）：
++// 异步设计（depth=3，XMX_NPU_DEPTH=2..4 可调；同步 MVP 路径已删除，NPU 只走这条）：
+ //   每次 RenderPair(frames>1)：
+ //     1) Start：录 CB1（npuin + prev copy）→ vkQueueSubmit（fence 只挂不等待）→ 入 pending FIFO；
+ //     2) Finish：等最老 pending 对的 CB1 fence（它在 2 次调用前提交，通常早就完成 → 0 等待）
+@@ -2320,16 +2186,13 @@
+ }
+ 
+ // Finish：按 FIFO 完成最老的 pending 对。
+-//
+-// OPT_NPU_ASYNC（默认开）：
+ //   1) 等 CB1 fence；
+ //   2) 输入 copy + ov_infer_request_start_async（不等待）；
+ //   3) 执行**上一对**延迟的 PresentSwapImages → 6.5ms 的 vkQueuePresentKHR 阻塞与本次 infer 重叠；
+ //   4) ov_infer_request_wait（通常已 0ms）+ staging out → out4 memcpy；
+ //   5) CB2(npuout)/acquire/present CB/submit（同旧逻辑）；
+-//   6) 本对的 PresentSwapImages 存起来，延迟到下一对 Finish 的 start_async 之后执行。
+-// 对照：XMX_NPU_ASYNC_INFER=0 → 旧同步 Infer + 立即 present（v8 行为）；XMX_NPU_DEFER_PRESENT=0
+-// → 不延迟 present（async 只与 acquire/录 present 重叠，基本无收益；用于拆开两项贡献）。
++//   6) 本对的 PresentSwapImages 存起来，延迟到下一对 Finish 的 start_async 之后执行
++//      （XMX_NPU_DEFER_PRESENT=1/0 覆盖默认；0 = 立即 present）。
+ bool Renderer::FinishOneNpuPair() {
+   if (npu_q_n_ <= 0) return true;
+   const uint32_t slot = npu_q_[npu_q_head_];
+@@ -2357,29 +2220,22 @@
+ 
+   double copy_ms = 0.0, start_ms = 0.0, inferwait_ms = 0.0, outcopy_ms = 0.0, presblk_ms = 0.0;
+   double npu_inf_ms = 0.0;
+-  bool npu_ok = true;
+-
+-  if (npu_async_infer_) {
+-    // 2) 输入 memcpy + start_async（CB1 fence 已过 → npuin 写的 in-buf 对 CPU 可见）
+-    const double tA0 = NowSeconds();
+-    npu_ok = ifnet_npu_impl_.InferBegin(in0, in1);
+-    copy_ms = ifnet_npu_impl_.last_copy_ms();
+-    start_ms = (NowSeconds() - tA0) * 1000.0 - copy_ms;
+-    // 3) overlap：上一对延迟的 present（6.5ms 阻塞）在 infer 飞行中执行
+-    const double tP0 = NowSeconds();
+-    if (npu_defer_active_ && !FlushDeferredPresent()) return false;
+-    presblk_ms = (NowSeconds() - tP0) * 1000.0;
+-    if (npu_ok) {
+-      // 4) wait infer（应 ≈0）+ staging→out4
+-      npu_ok = ifnet_npu_impl_.InferEnd(out4);
+-      inferwait_ms = ifnet_npu_impl_.last_wait_ms();
+-      outcopy_ms = ifnet_npu_impl_.last_outcopy_ms();
+-      npu_inf_ms = ifnet_npu_impl_.last_infer_ms();
+-    }
+-  } else {
+-    // 旧同步路径（对照）：NpuInferAndDump 原样（含 BindOut 开销），present 立即发
+-    npu_inf_ms = NpuInferAndDump(slot);
+-    if (npu_defer_active_ && !FlushDeferredPresent()) return false;
++
++  // 2) 输入 memcpy + start_async（CB1 fence 已过 → npuin 写的 in-buf 对 CPU 可见）
++  const double tA0 = NowSeconds();
++  bool npu_ok = ifnet_npu_impl_.InferBegin(in0, in1);
++  copy_ms = ifnet_npu_impl_.last_copy_ms();
++  start_ms = (NowSeconds() - tA0) * 1000.0 - copy_ms;
++  // 3) overlap：上一对延迟的 present（6.5ms 阻塞）在 infer 飞行中执行
++  const double tP0 = NowSeconds();
++  if (npu_defer_active_ && !FlushDeferredPresent()) return false;
++  presblk_ms = (NowSeconds() - tP0) * 1000.0;
++  if (npu_ok) {
++    // 4) wait infer（应 ≈0）+ staging→out4
++    npu_ok = ifnet_npu_impl_.InferEnd(out4);
++    inferwait_ms = ifnet_npu_impl_.last_wait_ms();
++    outcopy_ms = ifnet_npu_impl_.last_outcopy_ms();
++    npu_inf_ms = ifnet_npu_impl_.last_infer_ms();
+   }
+   if (!npu_ok) {
+     static int npu_async_fail_logs = 0;
+@@ -2388,38 +2244,7 @@
+            ifnet_npu_impl_.last_error());
+     std::memset(out4, 0, sizeof(float) * size_t(kIfnetNpuOutFloats));
+   }
+-  if (npu_async_infer_) DumpNpuPairOnce(in0, out4);
+-
+-  // 可选数值 A/B：XMX_NPU_VERIFY_LEGACY=1 → 同一对输入再跑一次旧同步 Infer（BindOut 到临时
+-  // out4）并逐字节比较。仅验证 run 用（会给该 run 增加 ~5ms/对 + set_output 开销）。
+-  if (npu_async_infer_ && npu_ok && std::getenv("XMX_NPU_VERIFY_LEGACY")) {
+-    static std::vector<float> legacy_tmp(size_t(kIfnetNpuOutFloats), 0.0f);
+-    static int vn = 0, vdiff = 0;
+-    static double vmax = 0.0;
+-    if (vn < 8) {
+-      const bool lok = ifnet_npu_impl_.Infer(in0, in1, legacy_tmp.data());
+-      int nd = 0;
+-      double mx = 0.0;
+-      if (lok) {
+-        const uint32_t* a = reinterpret_cast<const uint32_t*>(out4);
+-        const uint32_t* b = reinterpret_cast<const uint32_t*>(legacy_tmp.data());
+-        for (int i = 0; i < kIfnetNpuOutFloats; ++i) {
+-          if (a[i] != b[i]) {
+-            ++nd;
+-            const double d = std::fabs(double(out4[i]) - double(legacy_tmp[i]));
+-            if (d > mx) mx = d;
+-          }
+-        }
+-      }
+-      ++vn;
+-      vdiff += nd;
+-      if (mx > vmax) vmax = mx;
+-      if (vn == 1 || vn == 8) {
+-        Logf("[npu-verify] async vs legacy(out4): n=%d pairs, diff_floats=%d/%d, max_abs_diff=%.6g, legacy_ok=%d",
+-             vn, vdiff, vn * kIfnetNpuOutFloats, vmax, lok ? 1 : 0);
+-      }
+-    }
+-  }
++  DumpNpuPairOnce(in0, out4);
+ 
+   // 5) CB2：npuout（out4 → F/M 图）；重录 cmd_[slot]
+   const double tc0 = NowSeconds();
+@@ -2497,7 +2322,6 @@
+   npu_acc_in_ms_ += wait_ms;
+   npu_acc_age_ms_ += age_ms;
+   if (npu_inf_ms > npu_max_infer_ms_) npu_max_infer_ms_ = npu_inf_ms;
+-  na_acc_wait_ += wait_ms;
+   na_acc_copy_ += copy_ms;
+   na_acc_start_ += start_ms;
+   na_acc_presblk_ += presblk_ms;
+@@ -2505,24 +2329,7 @@
+   na_acc_outcopy_ += outcopy_ms;
+   na_acc_cb2_ += cb2_ms;
+   na_acc_epoch_ += epoch_ms;
+-  ++na_n_;
+-  if (++npu_frames_ >= 30) {
+-    const double n = double(npu_frames_);
+-    Logf("[ifnet-npu] 推理 avg %.2f ms (n=%.0f, max %.2f) | CB1 wait avg %.2f ms（提交→wait %.1f ms, depth=%d）",
+-         npu_acc_infer_ms_ / n, n, npu_max_infer_ms_, npu_acc_in_ms_ / n, npu_acc_age_ms_ / n,
+-         npu_async_depth_);
+-    const double oth = na_acc_epoch_ / n - na_acc_wait_ / n - na_acc_copy_ / n - na_acc_start_ / n -
+-                       na_acc_inferwait_ / n - na_acc_outcopy_ / n;
+-    Logf("[npu-async] epoch %.2f = CB1wait %.2f + copy %.2f + start %.2f + inferwait %.2f + outcopy %.2f + 其它(CB2录/acquire/present录/submit) %.2f | 并行 presblk %.2f | async=%d defer=%d",
+-         na_acc_epoch_ / n, na_acc_wait_ / n, na_acc_copy_ / n, na_acc_start_ / n,
+-         na_acc_inferwait_ / n, na_acc_outcopy_ / n, oth, na_acc_presblk_ / n,
+-         npu_async_infer_ ? 1 : 0, npu_defer_present_ ? 1 : 0);
+-    npu_acc_infer_ms_ = npu_acc_in_ms_ = npu_acc_age_ms_ = npu_max_infer_ms_ = 0.0;
+-    na_acc_wait_ = na_acc_copy_ = na_acc_start_ = na_acc_presblk_ = 0.0;
+-    na_acc_inferwait_ = na_acc_outcopy_ = na_acc_cb2_ = na_acc_epoch_ = 0.0;
+-    na_n_ = 0;
+-    npu_frames_ = 0;
+-  }
++  ++npu_frames_;  // 每 2s 由 main 的 take_npu_stats 读数并清零
+ 
+   P.active = false;
+   npu_q_head_ = (npu_q_head_ + 1) % kSlots;
+@@ -2531,7 +2338,6 @@
+   last_acquire_ms_ = static_cast<float>(acq_ms);
+   last_present_ms_ = static_cast<float>((NowSeconds() - tF0) * 1000.0);
+   last_wait_ms_ = 0.0f;
+-  npu_last_finished_slot_ = static_cast<int>(slot);  // [lat]
+   npu_last_finished_src_ts_ = P.src_ts;               // [lat] Start 时快照的源帧时间戳
+   return true;
+ }
+@@ -2556,10 +2362,8 @@
+   PushConstants pc = BasePushConstants();
+   const float t_step = FrameTimeStep(frames);
+   const float t_base = SynthTBase(frames);
+-  const float t0_synth = std::clamp(t_base + t_step, 0.05f, 0.95f);
+   pc.use_flow = 1;
+   pc.pad = 2;
+-  pc.net_t = t0_synth;  // interp 按 t/net_t 缩放流（3x/4x 多合成帧）
+   if (!StartNpuPair(frames, slot, pc, t_step, t_base, src_ts)) return false;
+ 
+   // 2) 动态早 Finish（延迟优化）：
+@@ -2569,11 +2373,9 @@
+   {
+     // 2026-12-17：drain 之后 A/B 证明早 Finish 反而更差（drain ON：early 32.1fps vs 关 41.0fps；
+     // early 命中率 43.6% → 30% 调用做 2 个 Finish、30% 做 0 个 → 4 张 present 连发 → present 阻塞
+-    // (>32ms 4%) → WGC 积压 → drain 丢帧 → 正反馈）。故默认关；`XMX_NPU_EARLY=1` 可开回旧行为，
+-    // `XMX_NPU_NO_EARLY=1` 仍强制关（向后兼容）。适配判据（命中率≥80% 且 CB1 wait<1.5ms）以后再谈。
+-    static const bool early_optin = std::getenv("XMX_NPU_EARLY") != nullptr;
+-    static const bool no_early_env = std::getenv("XMX_NPU_NO_EARLY") != nullptr;
+-    const bool early_allowed = early_optin && !no_early_env;
++    // (>32ms 4%) → WGC 积压 → drain 丢帧 → 正反馈）。故默认关；`XMX_NPU_EARLY=1` 可开回旧行为
++    // （按值解析）。适配判据（命中率≥80% 且 CB1 wait<1.5ms）以后再谈。
++    static const bool early_allowed = EnvFlag("XMX_NPU_EARLY", false);
+     const uint32_t oldest = npu_q_[npu_q_head_];
+     const bool early = early_allowed && npu_q_n_ > 0 && fence_pending_[oldest] &&
+                        vkGetFenceStatus(device_, fence_[oldest]) == VK_SUCCESS;
+@@ -2606,12 +2408,10 @@
+   if (frames > kMaxPresentFrames) frames = kMaxPresentFrames;
+   if (!have_prev_) frames = 1;  // 首帧没有上一帧可插
+   const bool want_synth = frames > 1;
+-  npu_last_finished_slot_ = -1;  // [lat] 每次 RenderPair 重置；FinishOneNpuPair 里置位
+-  npu_last_finished_src_ts_ = 0;  // [lat] 同上：仅本次 Finish 的对才有值
+-  const bool npu_path = want_synth && ifnet_active_ && ifnet_npu_;  // 本帧走 NPU 桥（同步 MVP）
++  npu_last_finished_src_ts_ = 0;  // [lat] 仅本次 Finish 的对才有值
+ 
+   // ---- NPU 异步流水线：合成帧走 Start/Finish 双阶段；单帧先收尾 pending 再走原单帧路径 ----
+-  if (npu_async_ && ifnet_active_ && ifnet_npu_) {
++  if (ifnet_active_ && ifnet_npu_) {
+     if (!have_prev_ && npu_q_n_ > 0) AbortNpuPending();  // 历史重置/开关切换：丢弃旧 pending 对
+     if (frames > 1) return RenderPairNpuAsync(frames, slot, src_ts);
+     while (npu_q_n_ > 0) {  // 单帧（mult=1 / 自动 1x）：先把 pending 对按序收尾，再走原单帧路径
+@@ -2692,15 +2492,9 @@
+       const float t0_synth = std::clamp(SynthTBase(frames) + FrameTimeStep(frames), 0.05f, 0.95f);
+       pc.use_flow = 1;
+       pc.pad = 2;
+-      pc.net_t = t0_synth;  // interp 按 t/net_t 缩放流，3x/4x 多合成帧不再重复同一画面
+       vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool_[slot], 4);
+-      if (ifnet_npu_) {
+-        // NPU 桥（CB1）：npuin 把 uPrev/uCur 采样成 in-buf；随后 CPU 同步等 fence → infer → npuout（CB2）
+-        RecordIfnetNpuIn(cmd, ds, slot);
+-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_[slot], 5);
+-      } else {
+-        RecordIfnet(cmd, ds, slot, t0_synth);
+-      }
++      // 走到这里只可能是 GPU/XMX ifnet（NPU 的合成帧在 RenderPairNpuAsync 里走 Start/Finish）。
++      RecordIfnet(cmd, ds, slot, t0_synth);
+       vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_[slot], 1);
+     } else {
+     // 0) XMX 多级块匹配（int8 矩阵乘）：粗(±24px) -> 细(±6px) -> 精(±1.5px + 亚像素)。
+@@ -2759,55 +2553,14 @@
+     // 首帧没有上一帧可插，光流/精修都跳过，但仍要写时间戳占位
+     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_[slot], 1);
+   }
+-  // NPU 模式：ts1=npuin 结束，ts2=CB1 结束（prev copy 后），ts3=CB2（npuout）结束
+-  //   → [perf] 的「光流=npuin」「XMX=prev copy」「合成=CPU NPU epoch（含提交，墙钟）」
+-  // GPU ifnet / 块匹配：保持原来的 ts2/ts3 位置。
+-  if (!npu_path) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_[slot], 2);
++  // GPU ifnet / 块匹配：ts1=光流结束，ts2=XMX 精修结束，ts3=合成结束。
++  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_[slot], 2);
+ 
+   // 4) 保存当前帧，供下一轮做 prev（放进 compute CB：fence 一 signal，prev 就绪）
+   RecordPrevCopy(cmd, slot);
+ 
+-  if (npu_path) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_[slot], 2);
+-  else vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_[slot], 3);
++  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_[slot], 3);
+   VK_CHECK(vkEndCommandBuffer(cmd));
+-
+-  // ---- NPU 模式（同步 MVP）：CB1（npuin + prev copy）提交并等 fence → CPU 读 in-buf →
+-  //      NPU 推理 → 写 out-buf → 重录 CB2（npuout）→ 后面按原流程提交/呈现 ----
+-  if (npu_path) {
+-    VkSubmitInfo s1{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+-    s1.commandBufferCount = 1;
+-    s1.pCommandBuffers = &cmd;
+-    VK_CHECK(vkResetFences(device_, 1, &fence));
+-    const double tin0 = NowSeconds();
+-    VK_CHECK(vkQueueSubmit(queue_, 1, &s1, fence));
+-    fence_pending_[slot] = true;
+-    VK_CHECK(vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX));
+-    vkResetFences(device_, 1, &fence);
+-    fence_pending_[slot] = false;  // CB1 已同步等完；CB2 提交后再置 true
+-    const double npu_in_ms = (NowSeconds() - tin0) * 1000.0;
+-
+-    // CPU：in-buf（HOST_COHERENT，fence 后可直接读）→ NPU → out-buf
+-    const double npu_inf_ms = NpuInferAndDump(slot);
+-    npu_acc_infer_ms_ += npu_inf_ms;
+-    npu_acc_in_ms_ += npu_in_ms;
+-    if (npu_inf_ms > npu_max_infer_ms_) npu_max_infer_ms_ = npu_inf_ms;
+-    if (++npu_frames_ >= 30) {
+-      const double n = double(npu_frames_);
+-      Logf("[ifnet-npu] 推理 avg %.2f ms (n=%.0f, max %.2f) | npuin 提交→fence %.2f ms（每 30 对帧）",
+-           npu_acc_infer_ms_ / n, n, npu_max_infer_ms_, npu_acc_in_ms_ / n);
+-      npu_acc_infer_ms_ = npu_acc_in_ms_ = npu_max_infer_ms_ = 0.0;
+-      npu_frames_ = 0;
+-    }
+-
+-    // CB2：npuout（out4 → F/M 图）。重录 cmd_[slot]（CB1 已在 fence 上完成，可安全复用）
+-    VK_CHECK(vkResetCommandBuffer(cmd, 0));
+-    VkCommandBufferBeginInfo bi2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+-    bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-    VK_CHECK(vkBeginCommandBuffer(cmd, &bi2));
+-    RecordIfnetNpuOut(cmd, ds);
+-    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_[slot], 3);
+-    VK_CHECK(vkEndCommandBuffer(cmd));
+-  }
+ 
+   // ---- present 命令缓冲：全部 render pass，等 acquire 信号量（vsync 节拍门控）----
+   // 合成帧时间位置 = 基值 + 显示节拍相对源帧间隔的相位（动态 t）；源帧间隔未知时退回均分。
+@@ -2847,24 +2600,12 @@
+   si[1].pSignalSemaphores = signal_sems;
+ 
+   VK_CHECK(vkResetFences(device_, 1, &fence));
+-  if (npu_path) {
+-    // NPU：CB2（npuout）已重录完成；提交它并 signal comp_done + fence。
+-    // CB1 已同步等过，所以 CB2 的 fence 完成 = 本帧 IFRNet 全部工作（含 CPU 推理）完成。
+-    VkSubmitInfo s2{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+-    s2.commandBufferCount = 1;
+-    s2.pCommandBuffers = &cmd;
+-    s2.signalSemaphoreCount = 1;
+-    s2.pSignalSemaphores = &comp_done;
+-    VK_CHECK(vkQueueSubmit(queue_, 1, &s2, fence));
+-    fence_pending_[slot] = true;
+-  } else {
+-    // 拆成两次提交（同一队列按序执行）：
+-    //   1) compute：不等 acquire，完成即 signal fence_——CPU 等栅栏回归 GPU 真实工作量
+-    //   2) present：等 compute 完成 + acquire（vsync 节拍），signal 各自的 present fence
+-    // 一次 vkQueueSubmit 只能挂一个 fence，两次提交才能让两个 fence 各司其职。
+-    VK_CHECK(vkQueueSubmit(queue_, 1, &si[0], fence));
+-    fence_pending_[slot] = true;
+-  }
++  // 拆成两次提交（同一队列按序执行）：
++  //   1) compute：不等 acquire，完成即 signal fence_——CPU 等栅栏回归 GPU 真实工作量
++  //   2) present：等 compute 完成 + acquire（vsync 节拍），signal 各自的 present fence
++  // 一次 vkQueueSubmit 只能挂一个 fence，两次提交才能让两个 fence 各司其职。
++  VK_CHECK(vkQueueSubmit(queue_, 1, &si[0], fence));
++  fence_pending_[slot] = true;
+   VK_CHECK(vkQueueSubmit(queue_, 1, &si[1], present_fence_[slot]));
+   present_pending_[slot] = true;
+ 
+@@ -2891,7 +2632,7 @@
+   const double n = double(acc_frames_ > 0 ? acc_frames_ : 1);
+   *flow_ms = float(acc_flow_ / n);
+   *refine_ms = float(acc_refine_ / n);
+-  if (npu_async_ && npu_epoch_n_ > 0) {
++  if (ifnet_npu_ && npu_epoch_n_ > 0) {
+     // 异步 NPU：CPU 墙钟 epoch = 等 CB1 + infer + CB2 录制/提交（大致是每对的真实成本；
+     // GPU 时间戳里的 ts3-ts2 含流水线驻留，不能当"合成"用时这里替换）
+     *render_ms = float(npu_acc_epoch_ms_ / double(npu_epoch_n_));
+@@ -2902,6 +2643,35 @@
+   acc_frames_ = 0;
+   npu_acc_epoch_ms_ = 0.0;
+   npu_epoch_n_ = 0;
++  return true;
++}
++
++// NPU 异步流水线统计快照（main 每 2s 取一次并清零）：默认 [perf] 行附带的 NPU 数字来自这里；
++// XMX_LOG_VERBOSE=1 时 main 还会打出与旧 [ifnet-npu] / [npu-async] 等价的完整分段。
++bool Renderer::take_npu_stats(NpuStats* out) {
++  if (!out || npu_frames_ == 0) return false;
++  const double n = double(npu_frames_);
++  out->n = npu_frames_;
++  out->infer_ms = npu_acc_infer_ms_ / n;
++  out->infer_max_ms = npu_max_infer_ms_;
++  out->cb1_wait_ms = npu_acc_in_ms_ / n;
++  out->cb1_age_ms = npu_acc_age_ms_ / n;
++  out->epoch_ms = na_acc_epoch_ / n;
++  out->copy_ms = na_acc_copy_ / n;
++  out->start_ms = na_acc_start_ / n;
++  out->inferwait_ms = na_acc_inferwait_ / n;
++  out->outcopy_ms = na_acc_outcopy_ / n;
++  out->cb2_ms = na_acc_cb2_ / n;
++  out->presblk_ms = na_acc_presblk_ / n;
++  out->other_ms = out->epoch_ms - out->cb1_wait_ms - out->copy_ms - out->start_ms -
++                  out->inferwait_ms - out->outcopy_ms;
++  out->depth = npu_async_depth_;
++  out->defer = npu_defer_present_;
++  // 清零（下一窗重新累计）
++  npu_acc_infer_ms_ = npu_acc_in_ms_ = npu_acc_age_ms_ = npu_max_infer_ms_ = 0.0;
++  npu_frames_ = 0;
++  na_acc_copy_ = na_acc_start_ = na_acc_presblk_ = 0.0;
++  na_acc_inferwait_ = na_acc_outcopy_ = na_acc_cb2_ = na_acc_epoch_ = 0.0;
+   return true;
+ }
+ 
+@@ -3105,55 +2875,6 @@
+     }
+     Logf("%s", buf);
+   }
+-  // 调试：XMX_DUMP_TENSOR=<path> 把 slot0 的 f16 张量池落盘，用于 split-K 数值 A/B 对照
+-  // （baseline vs split 用同一路径各跑一次，逐层比较；正常运行不触发）。
+-  if (const char* dump = std::getenv("XMX_DUMP_TENSOR")) {
+-    const auto& T = ifr_tensors();
+-    const VkDeviceSize bytes = VkDeviceSize(T.total) * 2;
+-    VkBuffer sb = VK_NULL_HANDLE;
+-    VkDeviceMemory sm = VK_NULL_HANDLE;
+-    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+-    bi.size = bytes;
+-    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+-    if (vkCreateBuffer(device_, &bi, nullptr, &sb) == VK_SUCCESS) {
+-      VkMemoryRequirements req{};
+-      vkGetBufferMemoryRequirements(device_, sb, &req);
+-      VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+-      ai.allocationSize = req.size;
+-      ai.memoryTypeIndex = FindHostVisibleMemory(
+-          req.memoryTypeBits,
+-          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+-      if (ai.memoryTypeIndex != UINT32_MAX &&
+-          vkAllocateMemory(device_, &ai, nullptr, &sm) == VK_SUCCESS &&
+-          vkBindBufferMemory(device_, sb, sm, 0) == VK_SUCCESS) {
+-        vkResetCommandBuffer(cmd, 0);
+-        VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+-        cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-        vkBeginCommandBuffer(cmd, &cbi);
+-        VkBufferCopy region{0, 0, bytes};
+-        vkCmdCopyBuffer(cmd, ifnet_tensor_buf_[0], sb, 1, &region);
+-        vkEndCommandBuffer(cmd);
+-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+-        si.commandBufferCount = 1;
+-        si.pCommandBuffers = &cmd;
+-        vkResetFences(device_, 1, &fence);
+-        vkQueueSubmit(queue_, 1, &si, fence);
+-        vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+-        void* mapped = nullptr;
+-        if (vkMapMemory(device_, sm, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
+-          FILE* fp = std::fopen(dump, "wb");
+-          if (fp) {
+-            std::fwrite(mapped, 1, (size_t)bytes, fp);
+-            std::fclose(fp);
+-            Logf("[ifnet-bench] dumped %u f16 tensors -> %s", T.total, dump);
+-          }
+-          vkUnmapMemory(device_, sm);
+-        }
+-      }
+-      if (sm) vkFreeMemory(device_, sm, nullptr);
+-      vkDestroyBuffer(device_, sb, nullptr);
+-    }
+-  }
+ }
+ 
+ // [resize] 清掉所有「跨帧/待回收」运行时状态。Shutdown() 与 Init() 都调用：
+@@ -3174,21 +2895,17 @@
+   ifnet_active_ = false;
+   ifnet_npu_ = false;
+   ifnet_gpu_ = false;
+-  npu_async_ = false;
+   npu_pending_ = {};
+   npu_q_ = {};
+   npu_q_head_ = npu_q_n_ = 0;
+-  npu_last_finished_slot_ = -1;
+   npu_last_finished_src_ts_ = 0;
+-  // OPT_NPU_ASYNC 状态：延迟 present 的 idx/sem 与分段统计全部清掉（句柄本身在 Shutdown 里销毁）
+-  npu_async_infer_ = false;
++  // 延迟 present 的 idx/sem 与分段统计全部清掉（句柄本身在 Shutdown 里销毁）
+   npu_defer_present_ = false;
+   npu_defer_active_ = false;
+   npu_defer_count_ = 0;
+   for (uint32_t i = 0; i < kMaxPresentFrames; ++i) npu_defer_sems_[i] = VK_NULL_HANDLE;
+-  na_acc_wait_ = na_acc_copy_ = na_acc_start_ = na_acc_presblk_ = 0.0;
++  na_acc_copy_ = na_acc_start_ = na_acc_presblk_ = 0.0;
+   na_acc_inferwait_ = na_acc_outcopy_ = na_acc_cb2_ = na_acc_epoch_ = 0.0;
+-  na_n_ = 0;
+   // [pace] 跨重建不复用上一代的 present 时刻（否则间隔会算进重建耗时）
+   pace_last_present_qpc_ = 0.0;
+   pace_intervals_ms_.clear();
+--- a/src/vk_renderer.h
++++ b/src/vk_renderer.h
+@@ -24,10 +24,8 @@
+   float inv_height;
+   int32_t flow_div;
+   int32_t pad;
+-  float net_t;      // IFRNet 推理时间位置（多合成帧时 interp 按 t/net_t 缩放流）
+-  // ---- 画质 A 档（A10 开关；在 vk_renderer.cpp 里由环境变量一次性解析后填入）----
+-  int32_t qflags;   // bit0=A1 抗振铃 clamp，bit1=A2 mask odds 按 t 重加权，bit2=A3 静态/零流早退，bit3=A5 mask 对比拉伸
+-  float mask_sharp; // A5 的 logit 拉伸系数 k（0=关，建议 1.5~2）
++  // 画质 A1–A3（抗振铃 clamp / mask odds 按 t 重加权 / 静态早退）已固化在 interp.frag 里。
++  // net_t（shader 从未读取）与 A5 mask_sharp 已删除。
+ };
+ 
+ struct RendererConfig {
+@@ -78,7 +76,6 @@
+   bool xmx_active() const { return xmx_active_; }
+   bool ifnet_active() const { return ifnet_active_; }
+   bool ifnet_npu() const { return ifnet_npu_; }  // true=IFRNet 走 NPU；false=GPU/XMX
+-  int last_npu_finished_slot() const { return npu_last_finished_slot_; }  // [lat]：本次 RenderPair 最后 Finish 的槽（-1=无）
+   // [lat] 口径修正：本次 Finish 的那一对在 Start 时快照的源帧时间戳（0=本次无 Finish）
+   INT64 last_npu_finished_src_ts() const { return npu_last_finished_src_ts_; }
+   // [pace] 每次 vkQueuePresentKHR 的提交时刻/阻塞时长统计（每 2s 由 main 取走并清零）
+@@ -95,7 +92,19 @@
+     double acq_avg_ms = 0.0, acq_max_ms = 0.0;
+   };
+   bool take_present_pace(PresentPaceStats* out);
+-  // [view-motion] t 策略开关：0=旧 t=D/dt；1=末端对齐 t=1-D/dt（2x）；2=均分；3=等速 t=1-D/T̄
++  // NPU 每 2s 的异步流水线统计快照（读数并清零）：
++  //   infer / CB1 wait / epoch 分段 / 延迟 present 阻塞。默认日志的 [perf] 行会带上它。
++  struct NpuStats {
++    uint32_t n = 0;
++    double infer_ms = 0.0, infer_max_ms = 0.0;
++    double cb1_wait_ms = 0.0, cb1_age_ms = 0.0;
++    double epoch_ms = 0.0, copy_ms = 0.0, start_ms = 0.0, inferwait_ms = 0.0;
++    double outcopy_ms = 0.0, cb2_ms = 0.0, presblk_ms = 0.0, other_ms = 0.0;
++    int depth = 0;
++    bool defer = false;
++  };
++  bool take_npu_stats(NpuStats* out);
++  // [view-motion] t 策略：默认 3=等速 t=1-D/T̄（仅 2x）；0=旧 t=D/dt（A/B 对照）
+   void set_t_mode(int m) { t_mode_ = m; }
+   // 开关切换后清掉历史帧，避免用很久以前的 prev 做插值
+   void ResetHistory() { have_prev_ = false; }
+@@ -162,7 +171,7 @@
+   VkShaderModule MakeModule(const uint8_t* code, size_t size);
+   uint32_t FindHostVisibleMemory(uint32_t type_bits, VkMemoryPropertyFlags want);
+ 
+-  // ---- sync（GPU ifnet / 块匹配 / NPU sync）与 async NPU 共用的步骤 ----
++  // ---- 同步路径（GPU ifnet / 块匹配）与 async NPU 共用的步骤 ----
+   // 这些 helper 是原来两份逐字重复块的唯一实现；调用参数/顺序与原逻辑一致。
+   bool AcquireSwapImages(uint32_t slot, uint32_t frames, uint32_t* idx);
+   bool PresentSwapImages(const uint32_t* idx, const VkSemaphore* signal_sems, uint32_t count);
+@@ -170,7 +179,6 @@
+   VkResult QueuePresentRecorded(const VkPresentInfoKHR* pi);
+   bool RecordPresentCommands(uint32_t slot, const uint32_t* idx, uint32_t frames,
+                              const PushConstants& pc, float t_base, float t_step);
+-  double NpuInferAndDump(uint32_t slot);
+   void WaitPresentSlot(uint32_t slot);
+   void RecordPrevCopy(VkCommandBuffer cmd, uint32_t slot);
+   float FrameTimeStep(uint32_t frames) const;
+@@ -323,7 +331,7 @@
+   // ifnet 分阶段统计（prep/enc/dec4/dec3/dec2/dec1/out）
+   double ifnet_acc_[8] = {};
+   uint32_t ifnet_frames_ = 0;
+-  // NPU 推理统计（每 30 次打一行 [ifnet-npu]）
++  // NPU 推理统计（每 2s 窗；take_npu_stats 读数后清零）
+   double npu_acc_infer_ms_ = 0.0;  // CPU ov_infer_request_infer 墙钟
+   double npu_acc_in_ms_ = 0.0;     // npuin 提交→fence 等待（含提交延迟）
+   double npu_max_infer_ms_ = 0.0;
+@@ -343,28 +351,24 @@
+   std::array<uint32_t, kSlots> npu_q_{};  // pending slot FIFO（按 CB1 提交顺序）
+   int npu_q_head_ = 0;
+   int npu_q_n_ = 0;
+-  bool npu_async_ = false;    // 走异步流水线（npu_async_depth_ >= 2 且未设 XMX_NPU_SYNC）
+   int npu_async_depth_ = 3;   // 在途 NPU 对上限（含本 call 正在 start 的）
+   int capture_lag_ = 2;       // main 的 lag（深度上限 = 10 - lag）
+   double npu_acc_age_ms_ = 0.0;    // CB1 提交 → 开始 wait 的间隔（slack，越大越不阻塞）
+   double npu_acc_epoch_ms_ = 0.0;  // finish epoch：wait + infer + CB2 提交（CPU 墙钟）
+-  int npu_last_finished_slot_ = -1;  // FinishOneNpuPair 设；RenderPair 开头清（[lat] 用）
+   INT64 npu_last_finished_src_ts_ = 0;  // [lat] FinishOneNpuPair 设（该对 src_ts）；RenderPair 开头清
+   uint32_t npu_epoch_n_ = 0;
+-  // ---- OPT_NPU_ASYNC：异步 infer + 延迟 present ----
+-  //   npu_async_infer_: Finish 里 InferBegin(copy+start_async) → 其它 CPU 活 → InferEnd(wait)
++  // ---- 异步 infer + 延迟 present（NPU 运行时唯一路径）----
++  //   Finish 里 InferBegin(copy+start_async) → 其它 CPU 活 → InferEnd(wait)
+   //   npu_defer_present_: 把本对的 PresentSwapImages 存起来，下一对 Finish 里在 InferBegin
+-  //     之后执行（6.5ms present 阻塞与下一对 infer 重叠）。XMX_NPU_ASYNC_INFER=0 退回旧行为。
+-  bool npu_async_infer_ = false;
++  //     之后执行（6.5ms present 阻塞与下一对 infer 重叠）。XMX_NPU_DEFER_PRESENT 可覆盖默认。
+   bool npu_defer_present_ = false;
+   bool npu_defer_active_ = false;
+   uint32_t npu_defer_idx_[kMaxPresentFrames] = {};
+   VkSemaphore npu_defer_sems_[kMaxPresentFrames] = {};
+   uint32_t npu_defer_count_ = 0;
+-  // [npu-async] 每 30 对的分段累计（ms）
+-  double na_acc_wait_ = 0.0, na_acc_copy_ = 0.0, na_acc_start_ = 0.0, na_acc_presblk_ = 0.0;
++  // [npu-async] 每 2s 窗的分段累计（ms；take_npu_stats 读数后清零）
++  double na_acc_copy_ = 0.0, na_acc_start_ = 0.0, na_acc_presblk_ = 0.0;
+   double na_acc_inferwait_ = 0.0, na_acc_outcopy_ = 0.0, na_acc_cb2_ = 0.0, na_acc_epoch_ = 0.0;
+-  uint32_t na_n_ = 0;
+   // bench 模式：逐 dispatch 打点
+   bool bench_stamps_ = false;
+   int bench_q_ = 12;
+--- a/src/wgc_capture.cpp
++++ b/src/wgc_capture.cpp
+@@ -110,20 +110,10 @@
+ constexpr INT32 kB8G8R8A8UIntNormalized = 87;
+ 
+ // [opt-p0] 有界 drain 上限：每次 GrabTexture 最多再取多少张「更新帧」（0 = 关闭 drain）。
+-// 默认 12：WGC 帧池只有 10 缓冲 → 一次能取空，同时循环有界（不是无上限的 while）。
+-// 环境变量：XMX_WGC_DRAIN=0 关闭（A/B 对照）；XMX_WGC_DRAIN_MAX=N 改单次上限（0..32）。
++// 固定 12：WGC 帧池只有 10 缓冲 → 一次能取空，同时循环有界（不是无上限的 while）。
++// 环境变量：XMX_WGC_DRAIN=0 关闭（A/B 对照，按值解析）。
+ int DrainMaxExtra() {
+-  static const int v = []() -> int {
+-    int m = 12;
+-    if (const char* e = std::getenv("XMX_WGC_DRAIN_MAX")) {
+-      const int x = std::atoi(e);
+-      if (x >= 0 && x <= 32) m = x;
+-    }
+-    if (const char* e = std::getenv("XMX_WGC_DRAIN")) {
+-      if (std::atoi(e) == 0) m = 0;  // 显式关闭（优先级高于 MAX）
+-    }
+-    return m;
+-  }();
++  static const int v = EnvFlag("XMX_WGC_DRAIN", true) ? 12 : 0;
+   return v;
+ }
+ 
+@@ -260,6 +250,13 @@
+   item_ = nullptr;
+   session_ = nullptr;
+   rt_device_ = nullptr;
++  // [resize] 清掉本次会话的尺寸变化标记与源帧 EMA：否则 Shutdown→Init 重建后旧标记仍为 true，
++  // 会让 main 再触发一次重建（resize 重建 2 次，NPU 模式每次 ~2–3s）。
++  size_changed_ = false;
++  last_src_time_ = 0;
++  src_frame_ms_ = 0.0;
++  src_fps_ = 0.0;
++  for (auto& t : src_time_) t = 0;
+   // [opt-p0] 有界 drain 计数随会话清零（main 重建时同步清自己的 delta 基准）
+   drain_dropped_ = 0;
+   drain_events_ = 0;
+@@ -552,8 +549,7 @@
+     return false;
+   }
+   pool_ = pool;
+-  Logf("[wgc-zc] 有界 drain: 单次最多丢 %d 帧（XMX_WGC_DRAIN=0 关闭 / XMX_WGC_DRAIN_MAX=N 调整）",
+-       DrainMaxExtra());
++  Logf("[wgc-zc] 有界 drain: 单次最多丢 %d 帧（XMX_WGC_DRAIN=0 关闭）", DrainMaxExtra());
+ 
+   IGraphicsCaptureSession* session = nullptr;
+   hr = pool->CreateCaptureSession(item, &session);
+@@ -645,7 +641,7 @@
+   // [opt-p0] 有界 drain：WGC 帧池是 FIFO（TryGetNextFrame 拿队首＝最老的一帧）。
+   // 我们零拷贝持有 4–5 张池纹理时池里可能积压 3–5 张 → 拿老帧会白背 50–120ms 排队延迟。
+   // 拿到第一张后若池里还有更新帧，就 CloseCaptureFrame 把旧帧还池、只留最新一张。
+-  // 单次 Grab 最多丢 DrainMaxExtra() 帧（默认 12 ≥ 池 10 缓冲 → 一次取空）；无积压时
++  // 单次 Grab 最多丢 DrainMaxExtra() 帧（固定 12 ≥ 池 10 缓冲 → 一次取空）；无积压时
+   // 只多一次返回空的 TryGetNextFrame，不丢帧。XMX_WGC_DRAIN=0 可关闭做 A/B 对照。
+   const int max_extra = DrainMaxExtra();
+   int dropped = 0;
+--- a/src/ifnet_npu.cpp
++++ b/src/ifnet_npu.cpp
+@@ -550,8 +550,6 @@
+   return true;
+ }
+ 
+-bool IfnetNpu::infer_inflight() const { return impl_ && impl_->async_inflight; }
+-
+ bool IfnetNpu::InferBegin(const float* img0, const float* img1) {
+   if (!impl_ || !impl_->req || !img0 || !img1 || !impl_->start_async || !impl_->wait) {
+     snprintf(last_error_, sizeof(last_error_), "IfnetNpu 未初始化（或 openvino 缺 async 符号）");
+@@ -582,7 +580,6 @@
+   last_copy_ms_ = std::chrono::duration<double, std::milli>(t_copy_end - t_call0).count();
+   I.async_t0 = Clock::now();
+   const ov_status_e st = I.start_async(I.req);
+-  last_start_ms_ = MsSince(t_copy_end);
+   last_wait_ms_ = 0.0;
+   last_outcopy_ms_ = 0.0;
+   if (st != OK) {
+--- a/src/ifnet_npu.h
++++ b/src/ifnet_npu.h
+@@ -31,7 +31,8 @@
+   bool Init(const wchar_t* model_xml, const wchar_t* openvino_dir);
+   void Shutdown();
+ 
+-  // 同步推理（MVP）：img0/img1 为 [3,64,112] NCHW f32，out4 为 57344 个 float。
++  // 同步推理（仅 bench/离线用；运行时走 InferBegin/InferEnd 异步流水线）：
++  // img0/img1 为 [3,64,112] NCHW f32，out4 为 57344 个 float。
+   bool Infer(const float* img0, const float* img1, float* out4);
+ 
+   // 异步推理（OPT_NPU_ASYNC）：Begin = 输入 memcpy + ov_infer_request_start_async；
+@@ -41,13 +42,11 @@
+   // set_output_tensor_by_index（10 槽轮转时那是 4 次调用 ≈1.5ms 的"输入 copy"假象）。
+   bool InferBegin(const float* img0, const float* img1);
+   bool InferEnd(float* out4);
+-  bool infer_inflight() const;
+ 
+   double last_infer_ms() const { return last_infer_ms_; }  // 同步: ov_infer 墙钟；异步: start→wait 墙钟
+   double last_total_ms() const { return last_total_ms_; }  // Infer()/Begin→End 全调用
+   double last_copy_ms() const { return last_copy_ms_; }    // 输入 memcpy（2×86KB）
+   double last_wait_ms() const { return last_wait_ms_; }    // InferEnd 里 ov_infer_request_wait 阻塞
+-  double last_start_ms() const { return last_start_ms_; }  // InferBegin 里 start_async 调用
+   double last_outcopy_ms() const { return last_outcopy_ms_; }  // InferEnd 里 staging→out4 memcpy
+   const char* last_error() const { return last_error_; }
+ 
+@@ -58,7 +57,6 @@
+   double last_total_ms_ = 0.0;
+   double last_copy_ms_ = 0.0;
+   double last_wait_ms_ = 0.0;
+-  double last_start_ms_ = 0.0;
+   double last_outcopy_ms_ = 0.0;
+   char last_error_[256] = {};
+ };
+--- a/src/capture.h
++++ b/src/capture.h
+@@ -44,8 +44,6 @@
+   // WGC 源窗口实际出帧率（由帧时间戳算出；DDA 模式返回 0）
+   double source_fps() const { return wgc_mode_ ? wgc_.source_fps() : 0.0; }
+   double source_frame_ms() const { return wgc_mode_ ? wgc_.source_frame_ms() : 0.0; }
+-  // 零拷贝 WGC：池纹理 idx 最近一帧的 SystemRelativeTime（100ns，QPC 时基）；DDA 返回 0
+-  INT64 wgc_src_time(int idx) const { return wgc_mode_ ? wgc_.src_time(idx) : 0; }
+   // 最近一次成功 Grab 的源帧时间戳（100ns，QPC 时基）：WGC=SystemRelativeTime，DDA=LastPresentTime；0=无
+   INT64 last_grab_src_time() const { return last_grab_src_time_; }
+   // [opt-p0] WGC 有界 drain 诊断（DDA 恒 0）——透传 WgcCapture
+--- a/src/common.h
++++ b/src/common.h
+@@ -4,6 +4,8 @@
+ #include <cstdio>
+ #include <cstdarg>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <string>
+ #include <share.h>
+ 
+@@ -135,3 +137,25 @@
+   QueryPerformanceCounter(&c);
+   return static_cast<double>(c.QuadPart) / static_cast<double>(f.QuadPart);
+ }
++
++// ---- 环境变量统一按「值」解析（不设=默认；0/off/false=关；其它=开；不再「存在即开」）----
++inline bool EnvFlag(const char* name, bool def) {
++  const char* e = std::getenv(name);
++  if (!e || !*e) return def;
++  if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
++      std::strcmp(e, "false") == 0)
++    return false;
++  if (std::strcmp(e, "on") == 0 || std::strcmp(e, "true") == 0) return true;
++  return std::atoi(e) != 0;
++}
++
++inline int EnvInt(const char* name, int def) {
++  const char* e = std::getenv(name);
++  return (e && *e) ? std::atoi(e) : def;
++}
++
++// XMX_LOG_VERBOSE=1：恢复每 2s 全部明细（默认只打 5 行摘要）。进程内只读一次。
++inline bool LogVerbose() {
++  static const bool v = EnvFlag("XMX_LOG_VERBOSE", false);
++  return v;
++}
+--- a/shaders/interp.frag
++++ b/shaders/interp.frag
+@@ -29,10 +29,7 @@
+   float inv_height;
+   int flow_div;
+   int pad;   // 0=无XMX块匹配 1=XMX块匹配 2=IFRNet
+-  float net_t;  // IFRNet 推理时间位置（多合成帧时按 t/net_t 缩放流）
+-  // ---- 画质 A 档（A10 开关，vk_renderer.cpp 从环境变量解析后填入）----
+-  int qflags;      // bit0=A1 抗振铃, bit1=A2 mask 重加权, bit2=A3 静态/零流早退, bit3=A5 mask 对比拉伸
+-  float mask_sharp; // A5 logit 拉伸系数 k（0=关）
++  // 画质 A1–A3 已固化在下面的 pad==2 分支里（A5 mask_sharp 从未启用，已删除）。
+ } pc;
+ 
+ vec3 sampleAt(sampler2D s, vec2 p, ivec2 maxp) {
+@@ -50,7 +47,7 @@
+     return;
+   }
+ 
+-  // ---- IFRNet 合成：双向流 warp + mask 混合 + 残差（+ A 档画质快赢 A1/A2/A3/A5）----
++  // ---- IFRNet 合成：双向流 warp + mask 混合 + 残差（+ 固化的 A1/A2/A3 画质）----
+   if (pc.pad == 2) {
+     // 网络输出图（112x64 网格）按全屏 uv 采样（硬件双线性放大）
+     vec2 uv = gl_FragCoord.xy / vec2(pc.width, pc.height);
+@@ -58,15 +55,15 @@
+     vec4 mr = texture(uMaskRes, uv);    // x = mask，yzw = res
+     // 网络 embt 通道权重全 0（惰性）→ 输出永远等价于 t=0.5 的中间帧。
+     // 目标时间 t 的两向流从 t=0.5 的流场按匀速线性缩放：flow0(t)=flow0(.5)*2t，
+-    // flow1(t)=flow1(.5)*2(1-t)。（之前拿 net_t=首个合成帧时刻当基准 → 3x/4x 的 fk 偏大。）
++    // flow1(t)=flow1(.5)*2(1-t)。
+     float tt = clamp(pc.t, 0.05, 0.95);
+     vec2 fk = vec2(clamp(tt * 2.0, 0.0, 4.0), clamp((1.0 - tt) * 2.0, 0.0, 4.0));
+ 
+-    // A3 静态区/零流早退（XMX_IFNET_STATIC，默认开）：和上一帧几乎一样（HUD/文字/UI/静态画面）
++    // A3 静态区/零流早退（固定开启）：和上一帧几乎一样（HUD/文字/UI/静态画面）
+     //   或两向光流都几乎为 0 → 直接输出当前帧（不 warp、不加 res，修静止区发虚 + res 微闪）。
+     //   diff 阈值 0.003（≈0.76/255 每通道）：0.010（块匹配分支的阈值）在平移 GT 上会误触发 0.52%
+     //   的平滑区、−0.12 dB；0.003 只误触发 0.02%、−0.004 dB。带 TAA 抖动的静态区由 flow<0.5px 兜底。
+-    if ((pc.qflags & 4) != 0) {
++    {
+       vec3 prevHere = texelFetch(uPrev, clamp(p, ivec2(0), maxp), 0).rgb;
+       float diff = length(cur - prevHere);
+       float flowPx = max(length(fl.xy * fk.x), length(fl.zw * fk.y));
+@@ -84,22 +81,20 @@
+     // 参考是 mask*warp(img0-mean) + (1-mask)*warp(img1-mean) + mean + res，
+     // 而 warp 线性、mask+(1-mask)=1 → 等于 mask*warp(img0) + (1-mask)*warp(img1) + res。
+     // （之前多加了 mean → 画面整体偏白。）
+-    // A2 mask odds 按 t 重加权（XMX_IFNET_MASK_REWEIGHT，默认开）：mask 是 t=0.5 的网络输出，
++    // A2 mask odds 按 t 重加权（固定开启）：mask 是 t=0.5 的网络输出，
+     //   目标 t 的 prev 权重应乘 odds((1-t)/t) → logit' = logit + ln((1-t)/t)。t=.5 恒等。
+-    // A5 mask 对比拉伸（XMX_IFNET_MASK_SHARP=k，默认关）：logit'' = k*logit'，缩窄 17px 软边。
+     float m = mr.x;
+-    if ((pc.qflags & 2) != 0 || (pc.qflags & 8) != 0) {
++    {
+       float mc = clamp(m, 1e-6, 1.0 - 1e-6);
+       float lg = log(mc / (1.0 - mc));
+-      if ((pc.qflags & 2) != 0) lg += log((1.0 - tt) / tt);
+-      if ((pc.qflags & 8) != 0) lg *= pc.mask_sharp;
++      lg += log((1.0 - tt) / tt);
+       m = 1.0 / (1.0 + exp(-lg));
+     }
+     vec3 base = m * w0 + (1.0 - m) * w1;
+     vec3 imgt = base + mr.yzw;
+-    // A1 局部抗振铃 clamp（XMX_IFNET_RINGCLAMP，默认开）：逐通道 clamp 到 [min(w0,w1), max(w0,w1)]
++    // A1 局部抗振铃 clamp（固定开启）：逐通道 clamp 到 [min(w0,w1), max(w0,w1)]
+     //   （δ=0），去掉 res 的过冲/光晕/振铃。
+-    if ((pc.qflags & 1) != 0) {
++    {
+       vec3 lo = min(w0, w1);
+       vec3 hi = max(w0, w1);
+       imgt = clamp(imgt, lo, hi);

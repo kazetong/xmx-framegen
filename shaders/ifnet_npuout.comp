@@ -1,0 +1,39 @@
+#version 460
+// NPU 桥（输出侧）：把 NPU out4 f32 buffer（binding 12）写回现有 RGBA16F 流图/掩码图（binding 3/4），
+// 语义与 GPU ifnet_out.comp 完全一致：
+//   图 F: (flow0.x*sx, flow0.y*sy, flow1.x*sx, flow1.y*sy)，sx=src_w/NW, sy=src_h/NH
+//   图 M: (mask, res.r, res.g, res.b)，mask 已由模型内 sigmoid
+// out4 布局（float 元素偏移）: flow0 [2*NP] | flow1 [2*NP] | mask [NP] | res [3*NP]，NCHW 行主序。
+layout(local_size_x = 32, local_size_y = 1) in;
+
+layout(binding = 12, std430) restrict readonly buffer NpuOut { float out4[]; };
+layout(binding = 3, rgba16f) uniform image2D uFlowOut;   // 图 F（流）
+layout(binding = 4, rgba16f) uniform image2D uMaskOut;   // 图 M（mask + res）
+
+layout(push_constant) uniform PC {
+  ivec4 a0;   // NW, NH, src_w, src_h
+  ivec4 a1;   // flow0_off, flow1_off, mask_off, res_off（float 元素偏移）
+} pc;
+
+void main() {
+  const int NW = pc.a0.x;
+  const int NH = pc.a0.y;
+  const int npix = NW * NH;
+  const int idx = int(gl_GlobalInvocationID.x);
+  if (idx >= npix) return;
+  const ivec2 p = ivec2(idx % NW, idx / NW);
+  const float sx = float(pc.a0.z) / float(NW);
+  const float sy = float(pc.a0.w) / float(NH);
+
+  const int f0 = pc.a1.x;
+  const int f1 = pc.a1.y;
+  const int mo = pc.a1.z;
+  const int ro = pc.a1.w;
+  const vec2 flow0 = vec2(out4[f0 + idx], out4[f0 + npix + idx]) * vec2(sx, sy);
+  const vec2 flow1 = vec2(out4[f1 + idx], out4[f1 + npix + idx]) * vec2(sx, sy);
+  const float mask = out4[mo + idx];
+  const vec3 res = vec3(out4[ro + idx], out4[ro + npix + idx], out4[ro + 2 * npix + idx]);
+
+  imageStore(uFlowOut, p, vec4(flow0, flow1));
+  imageStore(uMaskOut, p, vec4(mask, res));
+}

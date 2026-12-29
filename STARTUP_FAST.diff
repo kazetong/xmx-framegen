@@ -1,0 +1,238 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1731,6 +1731,68 @@
+           "J: high-load low-out window after grace → level2 (then depth3 probe chain)");
+     fprintf(f, "[J] watchdog suppressed in grace (t=3<6), re-armed at 6.1; live-like window out40/src48 → why=%d level=%d\n",
+             why, g.backoff_level);
++  }
++
++  // K) [startup-fast 2026-12-21] 启动卡顿修（live 213148–213291：depth1 20fps → 6s srcpause grace →
++  //    2.5→5→10→20s hold 链 → 43.7s 才 depth3 好）。验证两件事：
++  //    K1 启动期 severe 窗 → 直接 depth 1→3 + gov.Reset() → 下一对就回 cadence（不是 level2 1x hold）。
++  //    K2 depth1 短探测失败 → 切 depth3 后立刻 BeginProbe（不再等 5/10/20s hold）。
++  //    K3 轻级窗不算 severe（不触发快路）。
++  {
++    LowfpsWindow w;
++    w.pairs = 40; w.frames = 80; w.dropped = 54; w.win_sec = 2.0; w.src_fps = 48.0;
++    w.display_hz = 120.0; w.presblk_ms = 0.0; w.steps_ms = 48.0; w.out_fps = 40.0;
++    {
++      LowfpsGovernor g;
++      g.UpdateGuard(0.0, 48.0);
++      const int why = g.ObserveWindow(2.0, w);
++      check(LowfpsWindowReasonIsSevere(why) && why == kBoWinOut, "K1: startup severe window reason");
++      check(g.backoff_level == 2 && g.backoff_probe_fails == 0, "K1: severe window → level2 base state");
++      // main 的 startup-fast 分支：switch_npu_depth3() 成功 → gov.Reset() + stall_reset_due=false。
++      g.Reset();
++      check(g.backoff_level == 0 && !g.backoff_probe && g.backoff_probe_fails == 0,
++            "K1: startup fast cancels the 1x hold (Reset)");
++      const LowfpsDecision d = g.Decide(2.01, 1000.0 / 48.0, 48.0, D);
++      check(d.drive && !d.backoff && d.frames >= 2,
++            "K1: after depth3 switch → cadence immediately (no 1x hold)");
++      // stall_reset_due 若留着，下一次进 stall 分支会 ResetSoftKeepBackoff/软复位 —— 由 main 清掉；
++      // governor 侧确认 Reset 后不是 probe 状态（ResetSoftKeepBackoff 返回 false → 普通 Reset）。
++      check(!g.ResetSoftKeepBackoff(2.02), "K1: no phantom probe failure after startup Reset");
++      check(g.backoff_level == 0 && g.backoff_probe_fails == 0, "K1: ResetSoftKeepBackoff after Reset stays clean");
++      fprintf(f, "[K1] startup severe window → depth3 shortcut → gov.Reset → cadence next pair (level=%d)\n",
++              g.backoff_level);
++    }
++    {
++      LowfpsGovernor g;
++      g.UpdateGuard(0.0, 48.0);
++      g.ObserveWindow(2.0, w);  // level2 hold 2.5s
++      g.BeginProbe(4.52);
++      check(g.ProbeFailNow(4.60) && g.backoff_level == 2 && g.backoff_probe_fails == 1 &&
++                g.BackoffLeft(4.60) == 5.0,
++            "K2: depth1 short probe fail → level2 5s hold");
++      g.BeginProbe(4.60);  // [startup-fast] 切 depth3 后立即再探测（不等 hold）
++      check(g.backoff_level == 1 && g.backoff_probe && g.BackoffLeft(4.60) == 2.5,
++            "K2: after depth 1→3 retry BeginProbe immediately (no 5/10/20s wait)");
++      const LowfpsDecision d = g.Decide(7.11, 1000.0 / 48.0, 48.0, D);
++      check(d.drive && !d.backoff && g.backoff_level == 0 && g.backoff_probe_fails == 0,
++            "K2: depth3 probe survives → cadence resumes, fail streak resets");
++      fprintf(f, "[K2] depth1 probe fail → depth3 immediate BeginProbe → survive → level0 (fails=%d)\n",
++              g.backoff_probe_fails);
++    }
++    {
++      check(!LowfpsWindowReasonIsSevere(kBoWinDrop) && !LowfpsWindowReasonIsSevere(kBoWinMild) &&
++                !LowfpsWindowReasonIsSevere(kBoNone) && !LowfpsWindowReasonIsSevere(kBoWinOut - 1),
++            "K3: mild/drop/none reasons must not trigger the startup depth3 fast path");
++      LowfpsGovernor g;
++      LowfpsWindow wm;
++      wm.pairs = 85; wm.frames = 220; wm.dropped = 32; wm.win_sec = 2.029; wm.src_fps = 57.67;
++      wm.display_hz = 120.0; wm.presblk_ms = 14.55; wm.steps_ms = 1.32; wm.out_fps = 116.0;
++      const int why = g.ObserveWindow(2.029, wm);
++      check(why == kBoWinDrop && g.backoff_level == 1 && !LowfpsWindowReasonIsSevere(why),
++            "K3: mild window → level1 only (startup fast path must not fire)");
++      fprintf(f, "[K3] mild window → why=%d level=%d (not severe → no depth3 shortcut)\n", why,
++              g.backoff_level);
++    }
+   }
+ 
+   // G) 重放：installed log 62328 螺旋段 / 62525 AUTO=0 段（src=真源到达下界；压力=日志原值）。
+@@ -2885,6 +2947,27 @@
+   bool nativeBypassActive = false;
+   // 短探测判据：2x 探测对 pair_wall 超过它 → 立刻 ProbeFailNow 回原生直通（好段 pair 4–6ms，坏段 35–55ms）。
+   const double re9ShortProbeMs = EnvDouble("XMX_RE9_SHORT_PROBE_MS", 25.0);
++  // [startup-fast 2026-12-21] 启动卡顿修：默认开；env 仅供 A/B（不设=默认）：
++  //   XMX_STARTUP_FAST=0 关；XMX_STARTUP_FAST_S=30 启动期判定窗（秒）；
++  //   XMX_STARTUP_GAP_SKIP_S=5 启动开头多久内的离群 srcgap 不算源暂停（不进入 6s grace）。
++  const bool startup_fast_on = EnvFlag("XMX_STARTUP_FAST", true);
++  const double startup_fast_window_s = std::max(0.0, EnvDouble("XMX_STARTUP_FAST_S", 30.0));
++  const double startup_gap_skip_s = std::max(0.0, EnvDouble("XMX_STARTUP_GAP_SKIP_S", 5.0));
++  int startup_slow_pairs = 0;  // [startup-fast] 启动期 depth1 连续慢对计数（逐对快探）
++  // [startup-fast 2026-12-21] depth1 → depth3 切换 + depth3 的阈值放宽（原来只在「2x 短探测失败」里做，
++  //   抽成 lambda 供启动快路共用）：depth3 下每窗 drain drop ~14%（>12% 旧轻级阈值）是流水线多持有
++  //   2 帧的正常代价 → 放宽轻级判据，否则 level0 会被「win drain drop / pair acquire」轻级又钉回 level1。
++  //   depth3 下 [perf] 三 pass 合计 ~14–15ms 是 2 对在途的正常值（已实测 out 107fps），旧的 14ms
++  //   「win GPU 步骤慢」严重判据会把 2.6x 稳态每 ~15s 误打进 level2 原生直通。
++  auto switch_npu_depth3 = [&]() -> bool {
++    if (renderer.npu_async_depth() >= 3) return false;
++    renderer.set_npu_async_depth(3);
++    gov.cfg.bo_win_drop_frac = 2.0;
++    gov.cfg.bo_pair_acq_ms = 1e9;
++    gov.cfg.bo_win_mild_lag = 1e9;
++    gov.cfg.bo_win_steps_ms = 25.0;
++    return true;
++  };
+   // ---- [srcpause-fix 2026-12-20] 源暂停（菜单/加载）恢复 ----
+   //   现场（RE9 菜单，log 200125–200196）：开菜单那一对 pair wall=407.9ms 但 acq=400.7ms（等图）、
+   //   presblk=0.0 → 旧逻辑按 pair wall 触发 level1 → present-stall 软复位 → 窗级 'out<期望' → level2
+@@ -3167,6 +3250,14 @@
+         renderer.ResetHistory();
+         prev_hold_tex = -1;
+         ShowWindow(hwnd, SW_HIDE);
++        // [startup-fast 2026-12-21] 进原生直通前残留的 present-stall 复位/冷却标记必须清掉：
++        //   它们会在 hold 到期 BeginProbe(level1) 之后才被处理 → focus_reset_runtime(keep=true) →
++        //   ResetSoftKeepBackoff 把「还没渲染任何一对 2x 的探测」记成探测失败（probe_fails++ →
++        //   hold 5/10/20s）。live 213134–213291 的 2.5→5→10→20s「假失败」链就是这么来的
++        //   （stall_reset_due 来自 depth1 慢窗的 2s 窗；stall_cooldown_until 是软复位留下的 0.5s）。
++        //   进入 level2 已经是更强的处置，旧标记作废；否则 depth 1→3 之前会白等 37.5s。
++        stall_reset_due = false;
++        stall_cooldown_until = 0.0;
+         Logf("[re9-degrade] 进入原生直通：level2 退避 → 隐藏 overlay，停 Grab/RenderPair/present（归还 pending %d，在途 rel=%d，hold 剩 %.1fs）",
+              pendingFreed, rel_n, gov.BackoffLeft(tn));
+       }
+@@ -3393,7 +3484,13 @@
+             //   停抓造成的空档）也不触发——不能清掉 GPU 饱和退避的探测失败 streak。
+             const double tGapNow = NowSeconds();
+             const bool gapOutlier = gov.IsSourceGapPause(sdt_ms, src_ema_steady_ms, srcpause_gap_ms);
+-            if (srcpause_on && gapOutlier && gov.backoff_level == 0 && !nativeBypassActive &&
++            // [startup-fast 2026-12-21] 启动首个 srcgap（WGC/渲染器初始化造成，live 200ms @t=0.02s）不是
++            //   源暂停：旧逻辑 srcpause_recover → 6s 宽限把窗级背压判定整段屏蔽 → 前 6s depth1 20fps 白等。
++            //   启动开头 startup_gap_skip_s（默认 5s）内的离群空档只走下面的 stall_srcgap_until 静默，
++            //   不进入 srcpause grace；之后的菜单/加载 srcgap 行为不变。
++            const bool startup_gap = startup_fast_on && (tGapNow - tRunStart) < startup_gap_skip_s;
++            if (srcpause_on && gapOutlier && !startup_gap && gov.backoff_level == 0 &&
++                !nativeBypassActive &&
+                 tGapNow >= srcpause_cooldown_until) {
+               char why[96];
+               snprintf(why, sizeof(why), "srcgap %.1fms（稳态源 EMA %.1fms）", sdt_ms,
+@@ -3706,18 +3803,45 @@
+                 //   （CB1wait 30–44ms）。实测改 depth=3（Start 后不立即等 CB1，先让 2 对在途，
+                 //   等最老一对时其 CB1 已跑完）→ CB1wait 1.2–3.5ms、epoch 11ms、out 99–100fps。
+                 //   所以下一次 hold 到期用 depth3 再探测一次（成功留 depth3、失败才回原生）。
+-                if (renderer.npu_async_depth() < 3) {
+-                  renderer.set_npu_async_depth(3);
+-                  // depth3 下每窗 drain drop ~14%（>12% 旧轻级阈值）是流水线多持有 2 帧的正常代价 →
+-                  // 放宽这两项轻级判据，否则 level0 会被「win drain drop / pair acquire」轻级又钉回 level1。
+-                  gov.cfg.bo_win_drop_frac = 2.0;
+-                  gov.cfg.bo_pair_acq_ms = 1e9;
+-                  gov.cfg.bo_win_mild_lag = 1e9;  // depth3 pair 均 ~23ms vs 1.25×T≈23ms → 不要再轻压回 level1
+-                  // [eff-sweep] depth3 下 [perf] 三 pass 合计 ~14–15ms 是 2 对在途的正常值（已实测 out 107fps），
+-                  // 旧的 14ms「win GPU 步骤慢」严重判据会把 2.6x 稳态每 ~15s 误打进 level2 原生直通。
+-                  gov.cfg.bo_win_steps_ms = 25.0;
+-                  Logf("[re9-degrade] depth 1→3 再试：hold 到期用 depth3 探测（CB1wait 40ms→1–3ms 实测）");
++                if (switch_npu_depth3()) {
++                  // [startup-fast 2026-12-21] 既然切了 depth3，立刻用它再探一次，**不再等 5/10/20s hold**：
++                  //   原来 ProbeFailNow 先进入 level2 等到 20s 才用 depth3 探测（live 213285→213291 20s 空等）。
++                  //   BeginProbe 把 level2 直接拉回 level1(2x 探测，上限 2.5s) → 下一对就是 depth3 2x；
++                  //   探测窗安然度过 → level0 正常 cadence。若 depth3 也失败 → 照常指数 hold。
++                  gov.BeginProbe(NowSeconds());
++                  Logf("[re9-degrade] depth 1→3 立即再探测（不等 hold）：level1 2x probe，上限 %.1fs（CB1wait 40ms→1–3ms 实测）",
++                       gov.BackoffLeft(NowSeconds()));
+                 }
++              }
++            }
++            // [startup-fast 2026-12-21] 启动期逐对快探：冷启动 depth1 头几对 pair wall 就已 >「短探测」
++            //   阈值（25ms；再按真源间隔放宽到 max(25, 1.5×源帧间隔) 防 30fps 轻载误切）→ 连续 2 对
++            //   就直接 depth 1→3，不用等 2s 窗判定（窗级快路仍兜底）。轻载 pair 4–6ms 永不触发。
++            if (startup_fast_on && (tPairNow - tRunStart) < startup_fast_window_s &&
++                gov.backoff_level == 0 && renderer.npu_async_depth() == 1 && frames >= 2) {
++              const double src_ms = 1000.0 / std::max(1.0, capture.source_fps());
++              const double slow_ms = std::max(re9ShortProbeMs, 1.5 * src_ms);
++              if (pair_wall_ms > slow_ms) {
++                ++startup_slow_pairs;
++                if (startup_slow_pairs >= 2 && switch_npu_depth3()) {
++                  gov.Reset();
++                  stall_reset_due = false;
++                  // 切换后把本窗统计清零 → 下一窗全是 depth3 的干净数据（不让 depth1 慢对混进来误判）。
++                  fps_t0 = tPairNow;
++                  fps_count = 0;
++                  guard_win_pairs = 0;
++                  for (auto& h : lowfps_hist) h = 0;
++                  lowfps_win_n = lowfps_win_frames = lowfps_drive_n = 0;
++                  lowfps_win_dt_sum = 0.0;
++                  lowfps_win_span_n = 0;
++                  lowfps_win_span_sum = 0.0;
++                  stall_win_t0 = tPairNow;
++                  stall_win_n = 0;
++                  Logf("[startup-fast] 启动期 depth1 连续 %d 对 pair > %.0f ms（本对 %.1f ms）→ 直接 depth 1→3 + 回 cadence | 源EMA %.1f fps",
++                       startup_slow_pairs, slow_ms, pair_wall_ms, capture.source_fps());
++                }
++              } else {
++                startup_slow_pairs = 0;
+               }
+             }
+             }  // [srcpause-fix] if (!srcpaused_pair && tPairNow >= srcpause_grace_until)
+@@ -4199,13 +4323,29 @@
+               (now >= srcpause_grace_until) ? gov.ObserveWindow(now, lw) : 0;
+           if (bo_why) {
+             ++lowfps_backoff_events;
+-            Logf("[lowfps] 压力退避 触发(窗级): %s → level=%d%s | out %.0f fps | pair均 %.1f ms | 真源 %.1f fps | presblk %.1f | steps %.1f ms | drop %llu/%u | 期望输出 %.0f fps | 保持 %.1fs 探测失败 %d",
+-                 LowfpsBackoffReasonName(bo_why), gov.backoff_level,
+-                 gov.backoff_level == 2 ? " (1x 直通)" : " (frames=2)", out_fps,
+-                 win_sec * 1000.0 / double(std::max<uint32_t>(lowfps_win_n, 1)), src_fps_win,
+-                 lw.presblk_ms, lw.steps_ms, (unsigned long long)winDropped, lowfps_win_n,
+-                 std::min(double(display_hz), src_fps_win * double(gov.CapForSource(src_fps_win))),
+-                 gov.BackoffLeft(now), gov.backoff_probe_fails);
++            // [startup-fast 2026-12-21] 启动期 depth1 第一个严重掉队窗 → 不走「1x 原生直通 hold 2.5s →
++            //   2x 短探测失败 → 5/10/20s hold」，直接 depth 1→3（CB1wait 40ms→1–3ms 实测）并回正常
++            //   cadence 立刻生效。只在（a）启动窗内（默认 30s）（b）严重原因（out/pair lag/steps/presblk）
++            //   （c）depth1 时才走；轻载/正常窗不触发 → 保留 depth1 低延迟路径。
++            const bool severe_win = LowfpsWindowReasonIsSevere(bo_why);
++            if (startup_fast_on && severe_win && gov.backoff_level == 2 &&
++                gov.backoff_probe_fails == 0 && (now - tRunStart) < startup_fast_window_s &&
++                switch_npu_depth3()) {
++              gov.Reset();
++              stall_reset_due = false;  // 同一个慢窗刚被 watchdog 标记的复位也作废（否则 0.5s 软复位）
++              Logf("[startup-fast] 启动期 depth1 首窗严重掉队: %s → 直接 depth 1→3 + 回 cadence（免 1x hold 循环）| out %.0f fps | pair均 %.1f ms | 真源 %.1f fps | steps %.1f ms | drop %llu/%u",
++                   LowfpsBackoffReasonName(bo_why), out_fps,
++                   win_sec * 1000.0 / double(std::max<uint32_t>(lowfps_win_n, 1)), src_fps_win,
++                   lw.steps_ms, (unsigned long long)winDropped, lowfps_win_n);
++            } else {
++              Logf("[lowfps] 压力退避 触发(窗级): %s → level=%d%s | out %.0f fps | pair均 %.1f ms | 真源 %.1f fps | presblk %.1f | steps %.1f ms | drop %llu/%u | 期望输出 %.0f fps | 保持 %.1fs 探测失败 %d",
++                   LowfpsBackoffReasonName(bo_why), gov.backoff_level,
++                   gov.backoff_level == 2 ? " (1x 直通)" : " (frames=2)", out_fps,
++                   win_sec * 1000.0 / double(std::max<uint32_t>(lowfps_win_n, 1)), src_fps_win,
++                   lw.presblk_ms, lw.steps_ms, (unsigned long long)winDropped, lowfps_win_n,
++                   std::min(double(display_hz), src_fps_win * double(gov.CapForSource(src_fps_win))),
++                   gov.BackoffLeft(now), gov.backoff_probe_fails);
++            }
+           }
+         }
+         if (verbose) {
+--- a/src/lowfps_governor.h
++++ b/src/lowfps_governor.h
+@@ -62,6 +62,12 @@
+     case kBoWinMild: return "win 轻压";
+     default: return "-";
+   }
++}
++
++// [startup-fast 2026-12-21] 窗口级「严重」原因（out 远不达标 / pair 掉队 / GPU 步骤慢 / presblk 高）。
++//   startup-fast 只在严重窗触发 depth1→3 快路；轻级（drop / mild）不算。
++inline bool LowfpsWindowReasonIsSevere(int r) {
++  return r == kBoWinOut || r == kBoWinLag || r == kBoWinSteps || r == kBoWinPresblk;
+ }
+ 
+ struct LowfpsPolicyConfig {

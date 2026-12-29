@@ -1,0 +1,152 @@
+--- xmx-framegen/src/main.cpp
++++ xmx-framegen-re9/src/main.cpp
+@@ -3353,12 +3353,25 @@
+             // [re9-degrade v11.3] 短探测：只给「一对」2x 的机会；pair wall 一慢（>25ms）立即认输，
+             //   下一个循环顶部进入原生直通。原来要等 2s 窗判定 → 28–44fps 的 2s 掉档。
+             if (gov.backoff_level == 1 && gov.backoff_probe && frames >= 2 &&
+-                pair_wall_ms > re9ShortProbeMs) {
++                renderer.npu_async_depth() == 1 && pair_wall_ms > re9ShortProbeMs) {
+               if (gov.ProbeFailNow(NowSeconds())) {
+                 ++lowfps_backoff_events;
+-                Logf("[re9-degrade] 2x 短探测失败: pair %.1f ms > %.0f → level=2，hold %.1fs，探测失败=%d",
++                Logf("[re9-degrade] 2x 短探测失败(depth1): pair %.1f ms > %.0f → level=2，hold %.1fs，探测失败=%d",
+                      pair_wall_ms, re9ShortProbeMs, gov.BackoffLeft(NowSeconds()),
+                      gov.backoff_probe_fails);
++                // [re9-degrade v11.5] depth1 探测失败 = 我们的小提交在 GPU 99% 场景被排到游戏帧后面
++                //   （CB1wait 30–44ms）。实测改 depth=3（Start 后不立即等 CB1，先让 2 对在途，
++                //   等最老一对时其 CB1 已跑完）→ CB1wait 1.2–3.5ms、epoch 11ms、out 99–100fps。
++                //   所以下一次 hold 到期用 depth3 再探测一次（成功留 depth3、失败才回原生）。
++                if (renderer.npu_async_depth() < 3) {
++                  renderer.set_npu_async_depth(3);
++                  // depth3 下每窗 drain drop ~14%（>12% 旧轻级阈值）是流水线多持有 2 帧的正常代价 →
++                  // 放宽这两项轻级判据，否则 level0 会被「win drain drop / pair acquire」轻级又钉回 level1。
++                  gov.cfg.bo_win_drop_frac = 2.0;
++                  gov.cfg.bo_pair_acq_ms = 1e9;
++                  gov.cfg.bo_win_mild_lag = 1e9;  // depth3 pair 均 ~23ms vs 1.25×T≈23ms → 不要再轻压回 level1
++                  Logf("[re9-degrade] depth 1→3 再试：hold 到期用 depth3 探测（CB1wait 40ms→1–3ms 实测）");
++                }
+               }
+             }
+           }
+--- xmx-framegen/src/lowfps_governor.h
++++ xmx-framegen-re9/src/lowfps_governor.h
+@@ -442,6 +442,10 @@
+       backoff_until = std::max(backoff_until, now + cfg.backoff_hold_s);
+     }
+     if (!why) return 0;
++    // [re9-degrade v11.5] 探测窗里的「轻级」不算失败：depth3 时 drain drop ~14% 是流水线多持有
++    //   WGC 帧的正常代价、pair acquire 等待也是 depth3 的代价（main 切 depth3 时已把这俩阈值放宽）。
++    //   只有 severe（out 远不达标 / pair 掉队 / GPU 步骤慢）才判探测失败；否则探测到期 → level0。
++    if (!severe && backoff_level == 1 && backoff_probe) return 0;
+     // 窗口级：严重（输出远不达标 / 2x 也掉队 / GPU 步骤慢 / presblk 高）→ 直接 level2（1x 直通）；
+     //         轻级（drain 丢帧率 / presblk 12–22 / pair 均 >1.25×T）→ level1（frames=2）。
+     // level1 期间再遇严重 → 升 level2（2x 仍 40–60ms/对 → 及时 1x）。
+--- xmx-framegen/src/vk_renderer.cpp
++++ xmx-framegen-re9/src/vk_renderer.cpp
+@@ -378,6 +378,48 @@
+ }
+ 
+ bool Renderer::CreateDevice() {
++  // [re9-degrade v11.5] 全局队列优先级实验（VK_KHR_global_priority）：
++  //   GPU 99% 被游戏占满时默认 MEDIUM 的 compute 队列 CB1wait 30–44ms（npuin GPU 仅 ~0.1ms）。
++  //   HIGH 优先级队列可能让我们的小提交先被调度。env XMX_VK_PRIORITY=high（默认）/medium（关）。
++  //   本机 vulkaninfo：VK_KHR_global_priority rev1、VK_EXT_global_priority rev2、globalPriorityQuery=true。
++  bool has_gp = false;
++  {
++    uint32_t ngp = 0;
++    vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ngp, nullptr);
++    std::vector<VkExtensionProperties> gpe(ngp);
++    vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ngp, gpe.data());
++    for (auto& e : gpe)
++      if (std::strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) has_gp = true;
++  }
++  const char* prio_env = std::getenv("XMX_VK_PRIORITY");
++  // [v11.5] HIGH 实测对 CB1wait 没帮助（40.44ms 不变）→ 不默认开，仅保留 env A/B。
++  const bool want_high_prio = has_gp && prio_env && std::strcmp(prio_env, "high") == 0;
++  bool gp_high_main = false, gp_high_present = false;
++  if (has_gp) {
++    uint32_t ngqf = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &ngqf, nullptr);
++    std::vector<VkQueueFamilyProperties2> qfp(ngqf);
++    std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> gpp(ngqf);
++    for (uint32_t i = 0; i < ngqf; ++i) {
++      gpp[i] = VkQueueFamilyGlobalPriorityPropertiesKHR{
++          VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR};
++      qfp[i] = VkQueueFamilyProperties2{VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2};
++      qfp[i].pNext = &gpp[i];
++    }
++    vkGetPhysicalDeviceQueueFamilyProperties2(physical_device_, &ngqf, qfp.data());
++    auto fam_has_high = [&](uint32_t fam) -> bool {
++      if (fam >= ngqf) return false;
++      for (uint32_t j = 0; j < gpp[fam].priorityCount && j < VK_MAX_GLOBAL_PRIORITY_SIZE; ++j)
++        if (gpp[fam].priorities[j] == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR) return true;
++      return false;
++    };
++    gp_high_main = fam_has_high(queue_family_);
++    gp_high_present = present_queue_on_ && fam_has_high(present_family_);
++    Logf("[vk-prio] has_gp=%d family%u priorityCount=%u high=%d ; presentFamily=%u high=%d (want_high=%d)",
++         has_gp ? 1 : 0, queue_family_, gpp[queue_family_].priorityCount, gp_high_main ? 1 : 0,
++         present_family_, gp_high_present ? 1 : 0, want_high_prio ? 1 : 0);
++  }
++  const bool use_gp = want_high_prio && (gp_high_main || gp_high_present);
+   float prio = 1.0f;
+   VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+   q.queueFamilyIndex = queue_family_;
+@@ -399,6 +441,7 @@
+                                    VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+                                    VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME};
+   if (xmx_active_) exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
++  if (use_gp) exts.push_back(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+ 
+   VkPhysicalDeviceShaderFloat16Int8Features f16{
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+@@ -412,6 +455,25 @@
+ 
+   VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+   f2.pNext = xmx_active_ ? static_cast<void*>(&cm) : static_cast<void*>(&f16);
++
++  VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR gp_feat{
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR};
++  gp_feat.globalPriorityQuery = VK_TRUE;
++  VkDeviceQueueGlobalPriorityCreateInfoKHR gp_q[2]{};
++  if (use_gp) {
++    gp_feat.pNext = f2.pNext;
++    f2.pNext = &gp_feat;
++    if (gp_high_main) {
++      gp_q[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
++      gp_q[0].globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
++      q.pNext = &gp_q[0];
++    }
++    if (present_queue_on_ && gp_high_present) {
++      gp_q[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
++      gp_q[1].globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
++      q2.pNext = &gp_q[1];
++    }
++  }
+ 
+   VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+   ci.queueCreateInfoCount = present_queue_on_ ? 2 : 1;
+@@ -425,6 +487,10 @@
+     Logf("[vk] vkCreateDevice 失败: %s", vk_result_name(r));
+     return false;
+   }
++  Logf("[vk-prio] global priority %s（main=%s present=%s；XMX_VK_PRIORITY=%s）",
++       use_gp ? "HIGH" : "MEDIUM", gp_high_main && use_gp ? "HIGH" : "MEDIUM",
++       present_queue_on_ && gp_high_present && use_gp ? "HIGH" : "MEDIUM",
++       prio_env ? prio_env : "medium(默认；HIGH 需 XMX_VK_PRIORITY=high)");
+   vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+   if (present_queue_on_) {
+     vkGetDeviceQueue(device_, present_family_, 0, &present_queue_);
+--- xmx-framegen/src/vk_renderer.h
++++ xmx-framegen-re9/src/vk_renderer.h
+@@ -107,6 +107,10 @@
+   // [re9-degrade] 1x 保持期间 NPU 会被闲置：实测 idle 5–10s 后首次推理 ~497ms（CB1wait 正常）
+   //   → 2x 探测首对 510ms → present-stall 软复位。1x 时每 1.5s 调一次零输入推理保持 NPU 热。
+   bool NpuKeepAlive();
++  // [re9-degrade v11.5] GPU 饱和时 NPU 异步流水线深度：depth1(默认 zero) → CB1wait 40ms → 20 对/s；
++  //   depth3 → CB1wait 1–3ms、epoch 11ms、out 99–100fps（实测）。自适应切换用。
++  int npu_async_depth() const { return npu_async_depth_; }
++  void set_npu_async_depth(int d) { npu_async_depth_ = d < 1 ? 1 : (d > 4 ? 4 : d); }
+   // 本次 Init 的流图/掩码图网格（NPU 档位网格；GPU ifnet 回退为 112×64）
+   uint32_t flow_nw() const { return flow_nw_; }
+   uint32_t flow_nh() const { return flow_nh_; }

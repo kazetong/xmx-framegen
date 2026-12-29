@@ -1,0 +1,325 @@
+--- xmx-framegen/src/main.cpp (v11.8)
++++ xmx-framegen-menu/src/main.cpp
+@@ -1487,6 +1487,98 @@
+     check(g.backoff_level == 2 && g.backoff_probe_fails == 4 && g.BackoffLeft(39.90) == 20.0,
+           "F4: 封顶 20s");
+     fprintf(f, "[F4] short probe: BeginProbe / one-pair ProbeFailNow → level2 5→10→20s\n");
++  }
++
++  // H) [srcpause-fix] 源暂停（RE9 菜单）不是 GPU 压力：清退避 streak，真低帧退避路径保持。
++  {
++    // H1) 现场数值（log 200125：pair 407.9ms / acq 400.7ms / presblk 0.0 / frames=3）
++    LowfpsGovernor g;
++    g.UpdateGuard(0.0, 52.0);
++    LowfpsDecision d = g.Decide(0.0, 1000.0 / 52.0, 52.0, D);
++    check(d.frames >= 2, "H1: normal cadence before menu");
++    check(g.IsSourcePausePair(407.9, 400.7),
++          "H1: menu pair (acq 400.7 / pair 407.9) must be source pause");
++    check(g.ObserveSourcePause(0.2, 407.9, 400.7), "H1: ObserveSourcePause must return true");
++    check(g.backoff_level == 0 && g.backoff_probe_fails == 0 && !g.backoff_probe,
++          "H1: source pause leaves backoff 0");
++    check(g.srcpause_count == 1, "H1: srcpause_count++");
++    d = g.Decide(0.25, 1000.0 / 52.0, 52.0, D);
++    check(d.drive && !d.backoff && d.frames >= 2, "H1: next Decide is normal cadence (no backoff)");
++
++    // H2) 退避/l1 探测中遇到源暂停 → 全清（level 0, probe_fails 0），之后 ProbeFailNow 无效
++    LowfpsGovernor g2;
++    g2.UpdateGuard(0.0, 50.0);
++    LowfpsWindow w;
++    w.pairs = 40; w.frames = 90; w.dropped = 60; w.win_sec = 2.0; w.src_fps = 50.0;
++    w.display_hz = 120.0; w.presblk_ms = 0.0; w.steps_ms = 48.0; w.out_fps = 45.0;
++    g2.ObserveWindow(2.0, w);  // → level2
++    g2.BeginProbe(4.52);        // → level1 probe
++    check(g2.backoff_level == 1 && g2.backoff_probe, "H2: probe setup");
++    check(g2.ObserveSourcePause(5.0, 407.9, 400.7), "H2: source pause during probe");
++    check(g2.backoff_level == 0 && g2.backoff_probe_fails == 0 && !g2.backoff_probe,
++          "H2: source pause clears level2/probe_fails streak");
++    check(!g2.ProbeFailNow(5.01), "H2: ProbeFailNow after pause is no-op");
++
++    // H3) 真低帧（42fps，acq 15–30ms，pair 40–60ms）不能判 pause → 原 pair 级退避仍触发
++    LowfpsGovernor g3;
++    g3.UpdateGuard(0.0, 42.0);
++    const double acqs[] = {15.0, 20.0, 30.0};
++    for (double a : acqs) {
++      check(!g3.IsSourcePausePair(45.0, a), "H3: true-lowfps acq 15–30ms must NOT be source pause");
++    }
++    check(!g3.IsSourcePausePair(60.0, 30.0), "H3: acq<200ms / <80% pair is not pause");
++    check(!g3.ObserveSourcePause(0.1, 50.0, 20.0), "H3: ObserveSourcePause false for lowfps");
++    const int why3 = g3.ObservePair(0.2, 3, 50.0, 5.0, 20.0);
++    check((why3 == kBoPairAcq || why3 == kBoPairWall) && g3.backoff_level == 1,
++          "H3: true lowfps pair still → level1");
++
++    // H4) 阈值边界 & env 关闭（XMX_SRCPAUSE_RECOVER=0 = 旧行为）
++    LowfpsGovernor g4;
++    g4.cfg.srcpause_recover = false;
++    check(!g4.IsSourcePausePair(407.9, 400.7), "H4: switch off → incident pair not pause");
++    check(!g4.ObserveSourcePause(0.2, 407.9, 400.7), "H4: switch off → ObserveSourcePause false");
++    g4.UpdateGuard(0.0, 52.0);
++    g4.Decide(0.0, 1000.0 / 52.0, 52.0, D);
++    const int why4 = g4.ObservePair(0.2, 3, 407.9, 0.0, 400.7);
++    check(why4 == kBoPairWall && g4.backoff_level == 1, "H4: switch off → old pair-wall trigger intact");
++    LowfpsGovernor g5;
++    check(g5.IsSourcePausePair(407.9, 400.7) && g5.IsSourcePausePair(400.0, 320.0),
++          "H4: acq>200 and >=80% pair → pause");
++    check(!g5.IsSourcePausePair(407.9, 200.0) && !g5.IsSourcePausePair(500.0, 250.0),
++          "H4: acq==200 or acq<80% → not pause");
++    check(!g5.IsSourcePausePair(20.0, 18.0), "H4: normal 20ms pair, acq 18 → not pause");
++
++    // H5) [srcgap] 离群规则：52fps 菜单 275ms 空档 → pause；稳态 4fps 250ms 空档 → 不算暂停
++    LowfpsGovernor g6;
++    check(g6.IsSourceGapPause(275.0, 19.1, 150.0), "H5: 275ms gap vs steady 19ms → pause");
++    check(!g6.IsSourceGapPause(250.0, 250.0, 150.0), "H5: steady 4fps 250ms gap → not pause");
++    check(!g6.IsSourceGapPause(140.0, 0.0, 150.0), "H5: <150ms gap → not pause");
++    check(g6.IsSourceGapPause(200.0, 0.0, 150.0), "H5: >150ms gap, no EMA → pause");
++
++    // H6) NoteSourcePause 也清 guard（source pause = restart）
++    LowfpsGovernor g7;
++    for (int i = 0; i < 400; ++i) g7.UpdateGuard(i * 0.01, 10.0);
++    check(g7.guard_on, "H6: guard on at 10fps");
++    g7.NoteSourcePause(4.0);
++    check(!g7.guard_on && g7.backoff_level == 0, "H6: pause reset clears guard");
++
++    // H7) [srcpause-fix v2] live 23:30:35 实测：开菜单那一下 pair 725.1ms / acq 17.2ms（acq 不主导）
++    //     → 单对极端 stall 也算暂停；真低帧 40–60ms pair 不算。
++    LowfpsGovernor g8;
++    g8.UpdateGuard(0.0, 42.7);
++    check(!g8.IsSourcePausePair(725.1, 17.2), "H7: 725.1/acq17.2 is not acq-pause");
++    check(g8.IsSourceStallPair(725.1), "H7: pair 725.1ms → extreme stall = source pause");
++    check(g8.ObserveSourcePause(0.2, 725.1, 17.2), "H7: ObserveSourcePause catches extreme stall");
++    check(g8.backoff_level == 0 && g8.backoff_probe_fails == 0, "H7: extreme stall leaves backoff 0");
++    check(!g8.IsSourceStallPair(60.0) && !g8.IsSourceStallPair(120.0),
++          "H7: true lowfps pair 40–120ms is not extreme stall");
++    LowfpsGovernor g9;
++    g9.cfg.srcpause_recover = false;
++    check(!g9.IsSourceStallPair(725.1), "H7: switch off → extreme stall not pause");
++
++    fprintf(f, "[H] srcpause: incident (pair 407.9/acq 400.7) → pause, backoff=0; "
++               "low-fps (acq 15–30) → level1 intact; extreme stall 725.1/acq 17.2 → pause; "
++               "switch off → level1\n");
+   }
+ 
+   // G) 重放：installed log 62328 螺旋段 / 62525 AUTO=0 段（src=真源到达下界；压力=日志原值）。
+@@ -1910,6 +2002,14 @@
+     // [re9-degrade] 2x 探测失败 → 下一次 1x 保持时间翻倍（2.5→5→10→20s 封顶）
+     gov.cfg.backoff_escalate = EnvFlag("XMX_LOWFPS_BACKOFF_ESCALATE", true);
+     gov.cfg.backoff_hold_max_s = std::max(2.5, EnvDouble("XMX_LOWFPS_BACKOFF_MAX_S", 20.0));
++    // [srcpause-fix] 源暂停（菜单/加载等不出新帧）≠ GPU 压力：acq 等图极大 → 清退避 streak 回正常。
++    gov.cfg.srcpause_recover = EnvFlag("XMX_SRCPAUSE_RECOVER", true);
++    gov.cfg.srcpause_acq_ms = std::max(1.0, EnvDouble("XMX_SRCPAUSE_ACQ_MS", 200.0));
++    gov.cfg.srcpause_acq_frac = std::clamp(EnvDouble("XMX_SRCPAUSE_ACQ_FRAC", 0.8), 0.1, 1.0);
++    gov.cfg.srcpause_stall_ms = std::max(1.0, EnvDouble("XMX_SRCPAUSE_STALL_MS", 200.0));
++    Logf("[pacing] 源暂停恢复=%d（acq>%.0fms 且 ≥%.2f×pair，或 pair>%.0fms 极端 stall → 视为暂停、清退避；XMX_SRCPAUSE_RECOVER=0 回旧）",
++         gov.cfg.srcpause_recover ? 1 : 0, gov.cfg.srcpause_acq_ms, gov.cfg.srcpause_acq_frac,
++         gov.cfg.srcpause_stall_ms);
+     // [pace-smooth 2026-12-19] 48–60fps 纳入分数节拍（目标 120Hz）。默认 enter<59.5 / exit>=60.0 /
+     //   fixed2 安全区 EMA 门 59.5。XMX_PACE_FRAC_MIN_FPS=N（1..60）设门槛做 A/B；=0 还原 v10.9
+     //   旧行为（enter 46 / exit 50 / 近 2x 区一律固定 2x）。--lowfps-selftest 可用 g.cfg 直接测。
+@@ -2622,6 +2722,50 @@
+   bool nativeBypassActive = false;
+   // 短探测判据：2x 探测对 pair_wall 超过它 → 立刻 ProbeFailNow 回原生直通（好段 pair 4–6ms，坏段 35–55ms）。
+   const double re9ShortProbeMs = EnvDouble("XMX_RE9_SHORT_PROBE_MS", 25.0);
++  // ---- [srcpause-fix 2026-12-20] 源暂停（菜单/加载）恢复 ----
++  //   现场（RE9 菜单，log 200125–200196）：开菜单那一对 pair wall=407.9ms 但 acq=400.7ms（等图）、
++  //   presblk=0.0 → 旧逻辑按 pair wall 触发 level1 → present-stall 软复位 → 窗级 'out<期望' → level2
++  //   原生直通 → hold 2.5→5→10→20s 指数升级（关菜单后等 ~20s 才探测回 2x）= 用户「卡死失效」。
++  //   现在：acq 异常大（>acq_ms 且 ≥frac×pair）→ 视为源暂停，而非 GPU 压力：清 backoff_level /
++  //   probe_fails / guard / frac / cadence + 窗口/EMA/history（= 失焦暂停式 restart），跳过 pair 级
++  //   触发与短探测失败；恢复后给短宽限（默认 1.5s，暂停后首对 NPU 冷启动不判压力）。
++  //   [srcgap] 离群大空档（>max(gap_ms,4×稳态源 EMA)）且当前正常/非原生直通 → 同样走暂停恢复；
++  //   退避期间我们自己的停抓空档（level>0 / nativeBypass）不触发（不清 streak）。
++  //   真低帧 42fps（acq 15–30ms、pair 40–60ms → acq 占比 ≤50%）两项都不满足 → 原退避路径不变。
++  //   v2（live 23:30:35 实测）：开菜单那一下是 pair 725.1ms / acq 17.2ms（acq 不主导），acq 规则接不住 →
++  //   仍 level1→level2→hold 升级。所以再加「单对极端 stall（pair > 200ms）」也算暂停；并且宽限默认放到
++  //   6s：菜单态里 [srcgap] 离群 150–300ms 每隔一会儿来一次 → 每次都再触发暂停恢复并续宽限，
++  //   整个菜单 episode（3–5s 或更久）都被保护、不退避；关菜单后源变平稳 → 宽限到期前 cadence 已回 ~100。
++  //   env：XMX_SRCPAUSE_RECOVER=0 关；XMX_SRCPAUSE_GRACE_MS=6000；XMX_SRCPAUSE_COOLDOWN_MS=1000；
++  //        XMX_SRCPAUSE_GAP_MS=150；XMX_SRCPAUSE_STALL_MS=200（acq 阈值/占比见 XMX_SRCPAUSE_ACQ_MS/FRAC）。
++  const bool srcpause_on = gov.cfg.srcpause_recover;
++  const double srcpause_grace_ms = std::max(0.0, EnvDouble("XMX_SRCPAUSE_GRACE_MS", 6000.0));
++  const double srcpause_cooldown_ms = std::max(0.0, EnvDouble("XMX_SRCPAUSE_COOLDOWN_MS", 1000.0));
++  const double srcpause_gap_ms = std::max(1.0, EnvDouble("XMX_SRCPAUSE_GAP_MS", 150.0));
++  double srcpause_grace_until = 0.0;     // 恢复后短宽限截止：不判 pair/window 退避
++  double srcpause_cooldown_until = 0.0;  // 同一次暂停尾部（孤立 srcgap）不重复恢复
++  uint32_t srcpause_count = 0;           // 累计源暂停恢复次数
++  double src_ema_steady_ms = 0.0;        // 上一次 grab 后的源 EMA（判 srcgap 是否离群）
++  // 暂停恢复：先记下当时退避态（日志），再 focus_reset_runtime（gov.Reset + 窗口/EMA/history 全清）+
++  //   stall watchdog grace（同一次暂停不触发 present-stall 软复位）。
++  auto srcpause_recover = [&](double tNow, const char* why) {
++    const int lvlBefore = gov.backoff_level;
++    const int failsBefore = gov.backoff_probe_fails;
++    ++srcpause_count;
++    focus_reset_runtime(tNow, /*keep_gpu_backoff=*/false);  // gov.Reset() + 清窗口/EMA/history
++    srcpause_grace_until = tNow + srcpause_grace_ms / 1000.0;
++    srcpause_cooldown_until = tNow + srcpause_cooldown_ms / 1000.0;
++    stall_srcgap_until = tNow + stall_gap_grace_ms / 1000.0;
++    stall_streak = 0;
++    stall_win_t0 = 0.0;
++    stall_win_n = 0;
++    stall_win_ignore_until = tNow + 2.0;
++    stall_grace_until = tNow + 1.5;
++    src_ema_steady_ms = 0.0;
++    Logf("[srcpause] 源暂停恢复 #%u (%s): level %d→%d 探测失败 %d→%d；清窗口/EMA/history；宽限 %.0fms",
++         srcpause_count, why, lvlBefore, gov.backoff_level, failsBefore,
++         gov.backoff_probe_fails, srcpause_grace_ms);
++  };
+   // [batch-a-4] 重建失败/GPU stall → 不再直接 break（=进程退出）：主循环顶部门做指数退避重试，
+   // 期间消息泵照常（Ctrl+Alt+Q 仍有效）；连续 12 次失败才放弃退出（保留最后兜底）。
+   bool rebuild_due = false;
+@@ -3081,6 +3225,18 @@
+             stall_streak = 0;
+             stall_win_t0 = 0.0;
+             stall_win_n = 0;
++            // [srcpause-fix] 离群大空档（如 52fps → 菜单停 275ms）也算源暂停：清退避 streak/窗口/EMA。
++            //   稳态低帧（4fps 每帧 250ms：4×EMA=1000ms → 不算）不触发；正在退避/原生直通时（我们自己
++            //   停抓造成的空档）也不触发——不能清掉 GPU 饱和退避的探测失败 streak。
++            const double tGapNow = NowSeconds();
++            const bool gapOutlier = gov.IsSourceGapPause(sdt_ms, src_ema_steady_ms, srcpause_gap_ms);
++            if (srcpause_on && gapOutlier && gov.backoff_level == 0 && !nativeBypassActive &&
++                tGapNow >= srcpause_cooldown_until) {
++              char why[96];
++              snprintf(why, sizeof(why), "srcgap %.1fms（稳态源 EMA %.1fms）", sdt_ms,
++                       src_ema_steady_ms);
++              srcpause_recover(tGapNow, why);
++            }
+           }
+         }
+         lastSrcGapTs = src_ts;
+@@ -3100,6 +3256,8 @@
+         if (dt > 0.002 && dt < 0.2) ema_dt = ema_dt * 0.8 + dt * 0.2;
+       }
+       last_capture = grabNow;
++      // [srcpause-fix] 记录本次 grab 之后的源 EMA：下一次 [srcgap] 用它判断「离群」还是「稳态低帧」。
++      src_ema_steady_ms = capture.source_frame_ms();
+     }
+ 
+     // 渲染 g_lag 帧之前采集的那一帧（滞后越小延迟越低）
+@@ -3338,10 +3496,26 @@
+           // [lowfps-fix] 压力退避（pair 级）：本对 frames>=3 且 presblk / 整对墙钟 / acquire 超阈
+           //   → 立刻退 frames=2（level1）或 1x（level2），2.5s 迟滞。60fps(frames=2) 永不触发。
+           {
+-            const double pair_wall_ms = (NowSeconds() - tr0) * 1000.0;
+-            const int bo_why = gov.ObservePair(NowSeconds(), frames, pair_wall_ms,
+-                                               double(renderer.last_presblk_ms()),
+-                                               double(renderer.last_acquire_ms()));
++            const double tPairNow = NowSeconds();
++            const double pair_wall_ms = (tPairNow - tr0) * 1000.0;
++            const double acq_ms = double(renderer.last_acquire_ms());
++            // [srcpause-fix] 源暂停：acq 等图极大且占 pair 墙钟绝对多数（RE9 菜单 400.7/407.9ms）→
++            //   不是 GPU 压力。清退避 streak/窗口/EMA，且本对不参与 pair 级触发/短探测失败判定。
++            const bool srcpaused_pair =
++                srcpause_on && tPairNow >= srcpause_cooldown_until &&
++                (gov.IsSourcePausePair(pair_wall_ms, acq_ms) ||
++                 gov.IsSourceStallPair(pair_wall_ms));
++            if (srcpaused_pair) {
++              char why[96];
++              snprintf(why, sizeof(why), "%s: pair %.1f ms acq %.1f ms",
++                       gov.IsSourcePausePair(pair_wall_ms, acq_ms) ? "acq-pause" : "extreme-stall",
++                       pair_wall_ms, acq_ms);
++              srcpause_recover(tPairNow, why);
++            }
++            // [srcpause-fix] 恢复后短宽限（默认 1.5s）：暂停后首对 NPU 冷启动/排空不算 GPU 压力。
++            if (!srcpaused_pair && tPairNow >= srcpause_grace_until) {
++            const int bo_why = gov.ObservePair(tPairNow, frames, pair_wall_ms,
++                                               double(renderer.last_presblk_ms()), acq_ms);
+             if (bo_why) {
+               ++lowfps_backoff_events;
+               Logf("[lowfps] 压力退避 触发(对级): %s | frames=%u pair=%.1f ms presblk=%.1f acq=%.1f ms → level=%d%s（%.1fs 迟滞）",
+@@ -3377,6 +3551,7 @@
+                 }
+               }
+             }
++            }  // [srcpause-fix] if (!srcpaused_pair && tPairNow >= srcpause_grace_until)
+           }
+           // [present-stall] 逐对看门狗：单对「呈现」墙钟 >100ms → 标记复位；
+           //   另外统计 1s 窗的渲染 fps，<20 → 也标记复位（复位后 2–4s 静默期不判，避开启动/重建）。
+@@ -3849,7 +4024,9 @@
+           lw.presblk_ms = have_ns ? ns.presblk_ms : 0.0;
+           lw.steps_ms = have_pt ? double(fms + rms + pms) : 0.0;
+           lw.out_fps = out_fps;
+-          const int bo_why = gov.ObserveWindow(now, lw);
++          // [srcpause-fix] 源暂停恢复后的短宽限内不做窗级压力判定（窗口已在恢复时清零/重新计时）。
++          const int bo_why =
++              (now >= srcpause_grace_until) ? gov.ObserveWindow(now, lw) : 0;
+           if (bo_why) {
+             ++lowfps_backoff_events;
+             Logf("[lowfps] 压力退避 触发(窗级): %s → level=%d%s | out %.0f fps | pair均 %.1f ms | 真源 %.1f fps | presblk %.1f | steps %.1f ms | drop %llu/%u | 期望输出 %.0f fps | 保持 %.1fs 探测失败 %d",
+--- xmx-framegen/src/lowfps_governor.h (v11.8)
++++ xmx-framegen-menu/src/lowfps_governor.h
+@@ -114,6 +114,19 @@
+   //   env：XMX_LOWFPS_BACKOFF_ESCALATE=0 关；XMX_LOWFPS_BACKOFF_MAX_S=20 改封顶。
+   bool backoff_escalate = true;
+   double backoff_hold_max_s = 20.0;
++  // [srcpause-fix 2026-12-20] 源暂停（菜单/加载等游戏不出新帧）≠ GPU 压力。
++  //   pair wall 的绝大部分是 acquire 等图（acq > srcpause_acq_ms 且 ≥ srcpause_acq_frac×pair）
++  //   → 视为源暂停：不触发/升级压力退避，反而清掉退避 streak（level/probe_fails/guard/frac/cadence），
++  //   下一张源帧到来即回到正常 cadence。真低帧（42fps，acq 15–30ms，占比 <80%）不满足 → 老路径不变。
++  //   env 在 main.cpp 解析：XMX_SRCPAUSE_RECOVER=0 关闭（A/B 旧行为）；XMX_SRCPAUSE_ACQ_MS=200；
++  //   XMX_SRCPAUSE_ACQ_FRAC=0.8；XMX_SRCPAUSE_GAP_MS=150。
++  bool srcpause_recover = true;
++  double srcpause_acq_ms = 200.0;
++  double srcpause_acq_frac = 0.8;
++  // [srcpause-fix v2] live 实测（23:30:35）：开菜单那一下 = pair 725.1ms 但 acq 17.2ms（等图不主导），
++  //   acq 规则接不住 → 仍然 level1→level2→hold 升级。所以「单对极端 stall」（pair > stall_ms=200ms）
++  //   也算源暂停：清退避 streak + 宽限。真低帧（42fps）pair 40–60ms 永远达不到 200ms → 退避不变。
++  double srcpause_stall_ms = 200.0;
+ };
+ 
+ struct LowfpsWindow {
+@@ -156,6 +169,7 @@
+   double frac_low_since = 0.0, frac_high_since = 0.0;
+   int backoff_probe_fails = 0;   // 连续「level2→level1 2x 探测窗又严重掉队」次数（指数保持用）
+   bool backoff_probe = false;    // 当前 level1 是否为 level2 到期后的 2x 探测
++  uint32_t srcpause_count = 0;   // [srcpause-fix] 累计「源暂停」恢复次数
+ 
+   void Reset() {
+     cad.Reset();
+@@ -209,6 +223,49 @@
+       return true;
+     }
+     return false;
++  }
++
++  // [srcpause-fix 2026-12-20] 源暂停判定（RE9 菜单事故 log 200125：pair 407.9ms / acq 400.7ms /
++  //   presblk 0.0）。pair wall 几乎全是「等图」(acquire) → 不是在等 GPU 干活，不是 GPU 压力。
++  //   阈值：acq > srcpause_acq_ms（默认 200ms）**且** acq ≥ srcpause_acq_frac（默认 0.8）× pair wall。
++  //   真低帧（源 ~42fps，acq 15–30ms，pair 40–60ms → 占比 ≤50%）永不满足 → 退避路径保持原样。
++  bool IsSourcePausePair(double pair_ms, double acq_ms) const {
++    if (!cfg.srcpause_recover) return false;
++    if (acq_ms <= cfg.srcpause_acq_ms) return false;
++    return acq_ms >= cfg.srcpause_acq_frac * pair_ms;
++  }
++
++  // [srcpause-fix v2] 单对极端 stall（菜单刚打开那一下：pair 725ms，acq 17.2ms）也算暂停。
++  bool IsSourceStallPair(double pair_ms) const {
++    if (!cfg.srcpause_recover) return false;
++    return pair_ms > cfg.srcpause_stall_ms;
++  }
++
++  // [srcpause-fix] [srcgap] 大空档是否为「离群暂停」：> max(min_gap_ms, 4×稳态源间隔 EMA)。
++  //   稳态 4fps（EMA 250ms）的每帧 250ms 空档 → 250 < 1000 → 不算暂停（guard 低帧保护仍照旧）；
++  //   52fps（EMA 19ms）菜单停 275ms → 275 > 150 → 算暂停。
++  bool IsSourceGapPause(double gap_ms, double steady_src_ms,
++                        double min_gap_ms = 150.0) const {
++    if (!cfg.srcpause_recover) return false;
++    return gap_ms > std::max(min_gap_ms, 4.0 * steady_src_ms);
++  }
++
++  // [srcpause-fix] 源暂停恢复：与失焦暂停后 restart 等价 —— 清 backoff_level / probe_fails /
++  //   guard / frac / cadence（Reset()），backoff_count 累计保留、另计 srcpause_count。
++  //   main 在调用后再清窗口/EMA/history（focus_reset_runtime），并在下一张源帧到来后正常起步。
++  void NoteSourcePause(double /*now*/) {
++    if (!cfg.srcpause_recover) return;
++    ++srcpause_count;
++    Reset();
++  }
++
++  // pair 级入口：本对是源暂停 → NoteSourcePause 并返回 true（main 记 [srcpause]，跳过 ObservePair /
++  //   短探测失败判定）；返回 false 时调用方继续原有退避判定。XMX_SRCPAUSE_RECOVER=0 时恒 false
++  //   → 完全回到旧行为（菜单 pair 仍按 pair wall 触发 level1）。
++  bool ObserveSourcePause(double now, double pair_ms, double acq_ms) {
++    if (!IsSourcePausePair(pair_ms, acq_ms) && !IsSourceStallPair(pair_ms)) return false;
++    NoteSourcePause(now);
++    return true;
+   }
+ 
+   // [re9-degrade v11.3] 原生直通（level2）到期 → 开始一次「短探测」：level2 → level1(2x)，

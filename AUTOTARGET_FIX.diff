@@ -1,0 +1,551 @@
+--- a/src/capture.h
++++ b/src/capture.h
+@@ -41,6 +41,8 @@
+   UINT width() const { return width_; }
+   UINT height() const { return height_; }
+   bool valid() const { return dup_ != nullptr || (wgc_mode_ && wgc_.valid()); }
++  // [autotarget-fix] 最近一次 InitWgc 里 CreateForWindow 失败的 HRESULT（0=没有失败；见 WgcCapture）
++  unsigned last_create_for_window_hr() const { return wgc_.last_create_for_window_hr(); }
+   // WGC 源窗口实际出帧率（由帧时间戳算出；DDA 模式返回 0）
+   double source_fps() const { return wgc_mode_ ? wgc_.source_fps() : 0.0; }
+   double source_frame_ms() const { return wgc_mode_ ? wgc_.source_frame_ms() : 0.0; }
+--- a/src/wgc_capture.h
++++ b/src/wgc_capture.h
+@@ -38,6 +38,9 @@
+   UINT width() const { return width_; }
+   UINT height() const { return height_; }
+   bool valid() const { return pool_ != nullptr; }
++  // [autotarget-fix] 最近一次 Init/InitZeroCopy 里 CreateForWindow 失败的 HRESULT（0=没有失败）。
++  // 用来区分 E_INVALIDARG（幽灵窗/不可采集窗 → 立即拉黑）和其它瞬时失败。
++  unsigned last_create_for_window_hr() const { return last_create_hr_; }
+   // WGC 帧自带的时间戳 -> 源窗口实际出帧间隔（与我们的轮询频率无关）
+   double source_frame_ms() const { return src_frame_ms_; }
+   double source_fps() const { return src_fps_; }
+@@ -118,6 +121,7 @@
+   INT64 last_src_time_ = 0;
+   INT64 src_time_[kMaxTex] = {};
+   bool size_changed_ = false;
++  unsigned last_create_hr_ = 0;  // [autotarget-fix] 见 last_create_for_window_hr()
+   // [opt-p0] 有界 drain 计数（Shutdown 清零）
+   uint64_t drain_dropped_ = 0;
+   uint64_t drain_events_ = 0;
+--- a/src/wgc_capture.cpp
++++ b/src/wgc_capture.cpp
+@@ -416,6 +416,7 @@
+ 
+ bool WgcCapture::Init(ID3D11Device* device, HWND target, int buffers) {
+   if (!device || !target) return false;
++  last_create_hr_ = 0;  // [autotarget-fix] 本次尝试的 CreateForWindow HRESULT（0=未失败）
+   if (!LoadWinrt()) return false;
+ 
+   // WinRT 初始化：MTA 足够，配合 CreateFreeThreaded 帧池
+@@ -448,6 +449,7 @@
+   Logf("[wgc] step1c CreateForWindow hr=0x%08X item=%p", (unsigned)hr, item_);
+   interop->Release();
+   if (FAILED(hr) || !item_) {
++    last_create_hr_ = static_cast<unsigned>(hr);  // [autotarget-fix]
+     Logf("[wgc] CreateForWindow 0x%08X", static_cast<unsigned>(hr));
+     return false;
+   }
+@@ -601,6 +603,7 @@
+ 
+ bool WgcCapture::InitZeroCopy(IDXGIAdapter1* adapter, HWND target) {
+   if (!target) return false;
++  last_create_hr_ = 0;  // [autotarget-fix] 本次尝试的 CreateForWindow HRESULT（0=未失败）
+   if (!LoadWinrt()) return false;
+   if (!apartment_) {
+     if (g_ro_init(1) == S_OK) apartment_ = true;
+@@ -669,6 +672,7 @@
+   hr = interop->CreateForWindow(target, kIID_IGraphicsCaptureItem, &item_);
+   interop->Release();
+   if (FAILED(hr) || !item_) {
++    last_create_hr_ = static_cast<unsigned>(hr);  // [autotarget-fix]
+     Logf("[wgc-zc] CreateForWindow 0x%08X", (unsigned)hr);
+     return false;
+   }
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -151,9 +151,17 @@
+   return ToLowerW(name);
+ }
+ 
+-static bool IsExcludedWindow(HWND h) {
++static bool IsExcludedClass(HWND h) {
+   wchar_t cls[128]{};
+   GetClassNameW(h, cls, 128);
++  // [autotarget-fix] 精确类名（片段匹配会误伤）：Ghost = 2026-12-19 18:02 事故元凶
++  //（标题 "PEAK ("、proc 空、1920×1080、CreateForWindow 0x80070057）；IME / MSCTFIME UI /
++  // CiceroUIWndFrame = 输入法 / Text Services 的 UI 窗口。注意不能对 "IME" 做子串匹配（会误伤含 IME 的类名）。
++  static const wchar_t* kExcludedClassExact[] = {L"Ghost", L"IME", L"MSCTFIME UI",
++                                                 L"CiceroUIWndFrame"};
++  for (auto* e : kExcludedClassExact) {
++    if (_wcsicmp(cls, e) == 0) return true;
++  }
+   // [auto] 类名按「片段」匹配：Chrome_WidgetWin_1（Electron/浏览器）、Windows.UI.Core.CoreWindow（UWP）、
+   // Qt5QWindowIcon（Qt 应用）、XamlExplorerHostIslandWindow_WASDK、TaskManagerWindow… 都不是游戏。
+   // 注意：绝区零/RE9 是 UnityWndClass / 带标题的窗口化游戏，不含这些片段 —— 不能按「有 caption」排除。
+@@ -162,12 +170,16 @@
+       L"Shell_SecondaryTrayWnd", L"Progman", L"WorkerW", L"IslandWindow", L"TaskManagerWindow",
+       L"Qt", L"XmxFgStats", L"MultitaskingViewFrame", L"ForegroundStaging",
+       L"TaskListThumbnailWnd", L"XamlExplorerHostIslandWindow", L"NarratorHelperWindow",
+-      L"ThumbnailDeviceHelperWnd", L"EdgeUiInputTopWndClass", L"DummyDWMListenerWindow"};
++      L"ThumbnailDeviceHelperWnd", L"EdgeUiInputTopWndClass", L"DummyDWMListenerWindow",
++      L"MSCTFIME", L"CiceroUIWndFrame", L"tooltips_class32"};
+   for (auto* e : kExcludedClassSub) {
+     if (wcsstr(cls, e) != nullptr) return true;
+   }
++  return false;
++}
++
++static bool IsExcludedProcessName(const std::wstring& proc) {
+   // [auto] 系统外壳 / 浏览器 / 游戏平台 / 系统工具 / OSD 覆盖层进程（小写，按片段匹配），不是要插帧的游戏。
+-  const std::wstring proc = ProcessName(h);
+   static const wchar_t* kProcExcluded[] = {
+       L"explorer.exe",             L"clicktodo.exe",            L"textinputhost.exe",
+       L"applicationframehost.exe", L"systemsettings.exe",       L"searchhost.exe",
+@@ -185,6 +197,10 @@
+     if (proc.find(e) != std::wstring::npos) return true;
+   }
+   return false;
++}
++
++static bool IsExcludedWindow(HWND h) {
++  return IsExcludedClass(h) || IsExcludedProcessName(ProcessName(h));
+ }
+ 
+ static std::wstring WindowTitle(HWND h) {
+@@ -237,30 +253,115 @@
+          r.bottom >= m.bottom - 2;
+ }
+ 
+-// [auto] 自动跟随前景游戏窗口的「游戏候选」判定：
++// ---- [autotarget-fix 2026-12-19] WGC 失败窗口黑名单 + 候选拒绝原因 ----
++// 现场（tmp\stuck_1802.txt 172877–173112）：Ghost 窗（标题 "PEAK ("、proc 空、1920×1080）通过旧候选
++// → 切过去 → CreateForWindow 0x80070057 → resize 对同一 hwnd 连试 20 次（含零拷贝发现 12s）
++// → 盲回退 DDA（耗时 19.40s）；g_capture_wgc=false 还被 toggle 的 SaveConfig 持久化成 capture=dda。
++// 修：① 候选拒绝原因统一由 GameWindowCandidateRejectReason 给出（日志与筛选同源）
++//     ② InitWgc 失败 → 立刻把该 hwnd 拉黑 60s（窗口消失即清）→ 重新选目标（上次好目标优先）；
++//        不再对同一 hwnd 连试，也不再自动回退 DDA。
++struct AutoTargetBadEntry {
++  HWND hwnd = nullptr;
++  double until = 0.0;
++};
++static std::vector<AutoTargetBadEntry> g_autoBadTargets;
++static double g_autoBadTtlSec = 60.0;        // XMX_AUTOTARGET_BAD_TTL_MS 可调（测试用）
++static HWND g_autoLastGoodTarget = nullptr;  // 上一次 InitWgc 成功的窗口（失败后优先切回它）
++
++static bool IsAutoTargetBlacklisted(HWND h) {
++  if (!h) return false;
++  const double now = NowSeconds();
++  for (size_t i = 0; i < g_autoBadTargets.size();) {
++    // 过期或窗口已消失 → 清掉（窗口消失后 hwnd 即使被复用也不受旧条目影响）
++    if (!IsWindow(g_autoBadTargets[i].hwnd) || g_autoBadTargets[i].until <= now) {
++      g_autoBadTargets[i] = g_autoBadTargets.back();
++      g_autoBadTargets.pop_back();
++      continue;
++    }
++    if (g_autoBadTargets[i].hwnd == h) return true;
++    ++i;
++  }
++  return false;
++}
++
++static void MarkAutoTargetBad(HWND h) {
++  if (!h) return;
++  const double until = NowSeconds() + g_autoBadTtlSec;
++  for (auto& e : g_autoBadTargets) {
++    if (e.hwnd == h) {
++      e.until = until;
++      return;
++    }
++  }
++  g_autoBadTargets.push_back({h, until});
++}
++
++// 拒绝日志去重：同一个 hwnd+reason 只打一次（0.5s 巡检不刷屏）。
++static HWND g_autoRejectLogHwnd = nullptr;
++static std::wstring g_autoRejectLogReason;
++static void LogAutoCandidateReject(HWND h, const wchar_t* reason) {
++  if (!h || !reason) return;
++  if (h == g_autoRejectLogHwnd && g_autoRejectLogReason == reason) return;
++  g_autoRejectLogHwnd = h;
++  g_autoRejectLogReason = reason;
++  Logf("[auto] 拒绝 \"%ls\" (class=%ls proc=%ls hwnd=%p reason=%ls)", WindowTitle(h).c_str(),
++       WindowClass(h).c_str(), ProcessName(h).c_str(), (void*)h, reason);
++}
++
++// [auto] 自动跟随前景游戏窗口的「游戏候选」判定（nullptr = 通过）：
+ //   可见、非最小化、非我方、不在排除列表（类名/进程名，见 IsExcludedWindow）；DWM 未 cloak；
+-//   盖满所在显示器 或 可见面积 ≥ 显示器面积的 60%。
+-static bool IsGameWindowCandidate(HWND h) {
+-  if (!h || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) return false;
+-  if (IsOurWindow(h) || IsExcludedWindow(h)) return false;
++//   有进程名（GetWindowThreadProcessId → OpenProcess / QueryFullProcessImageName 成功）、
++//   有标题（Unity/Unreal 类允许空标题——绝区零等窗口标题是空串）、非 tool/layered/owned、
++//   WS_VISIBLE；盖满所在显示器 或 可见面积 ≥ 显示器面积的 60%。
++static const wchar_t* GameWindowCandidateRejectReason(HWND h) {
++  if (!h) return L"null";
++  if (!IsWindow(h)) return L"not-window";
++  if (!IsWindowVisible(h)) return L"not-visible";
++  if (IsIconic(h)) return L"iconic";
++  if (IsOurWindow(h)) return L"ours";
++  if (IsAutoTargetBlacklisted(h)) return L"blacklisted-wgc";
++  const LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
++  if (!(style & WS_VISIBLE)) return L"style-not-visible";
++  const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
++  if (ex & WS_EX_TOOLWINDOW) return L"exstyle-toolwindow";
++  if (ex & WS_EX_LAYERED) return L"exstyle-layered";
++  if (GetWindow(h, GW_OWNER) != nullptr) return L"owned";
++  if (IsExcludedClass(h)) return L"class-excluded";
++  const std::wstring proc = ProcessName(h);
++  // 无进程：GetWindowThreadProcessId 给 pid=0，或 OpenProcess/QueryFullProcessImageName 取不到 exe。
++  // 18:02 的 Ghost 窗就是 proc 空 → 旧代码只按类名/进程黑名单过滤 → 它通过了。
++  if (proc.empty()) return L"proc-empty";
++  if (IsExcludedProcessName(proc)) return L"proc-excluded";
+   // 被 DWM cloak（隐藏）的 UWP 后台窗口：IsWindowVisible 仍为 true，但用户看不见 → 不是候选。
+   DWORD cloaked = 0;
+   if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+       cloaked != 0)
+-    return false;
++    return L"cloaked";
++  if (GetWindowTextLengthW(h) <= 0) {
++    // 标题为空：只放行 Unity/Unreal 类（绝区零等 Unity 游戏标题就是空串，旧注释明确不能一刀切）。
++    const std::wstring cl = ToLowerW(WindowClass(h));
++    if (cl.find(L"unity") == std::wstring::npos && cl.find(L"unreal") == std::wstring::npos)
++      return L"no-title";
++  }
+   const RECT r = VisibleWindowRect(h);
+   const long long w = static_cast<long long>(r.right - r.left);
+   const long long hh = static_cast<long long>(r.bottom - r.top);
+-  if (w < 640 || hh < 360) return false;
+-  if (IsFullscreenWindow(h, r)) return true;
++  if (w < 640 || hh < 360) return L"too-small";
++  if (IsFullscreenWindow(h, r)) return nullptr;
+   MONITORINFO mi{};
+   mi.cbSize = sizeof(mi);
+-  if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) return false;
++  if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
++    return L"no-monitor";
+   const long long mw = static_cast<long long>(mi.rcMonitor.right - mi.rcMonitor.left);
+   const long long mh = static_cast<long long>(mi.rcMonitor.bottom - mi.rcMonitor.top);
+-  if (mw <= 0 || mh <= 0) return false;
++  if (mw <= 0 || mh <= 0) return L"no-monitor";
+   // ≥ 屏 60%（整数运算；绝区零窗口化 1922×1119 在 1920×1080 屏上 ≈ 104%）
+-  return w * hh * 10 >= mw * mh * 6;
++  if (w * hh * 10 >= mw * mh * 6) return nullptr;
++  return L"area<60%";
++}
++
++static bool IsGameWindowCandidate(HWND h) {
++  return GameWindowCandidateRejectReason(h) == nullptr;
+ }
+ 
+ // [auto] 在所有顶层窗口里挑面积最大的「游戏候选」。
+@@ -270,11 +371,28 @@
+     HWND skip;
+     HWND best;
+     long long area;
+-  } st{skip, nullptr, 0};
++    HWND rejected;
++    long long rejectedArea;
++    const wchar_t* rejectedReason;
++  } st{skip, nullptr, 0, nullptr, 0, nullptr};
+   EnumWindows(
+       [](HWND hwnd, LPARAM lp) -> BOOL {
+         auto* c = reinterpret_cast<Ctx*>(lp);
+-        if (hwnd == c->skip || !IsGameWindowCandidate(hwnd)) return TRUE;
++        if (hwnd == c->skip) return TRUE;
++        const wchar_t* reason = GameWindowCandidateRejectReason(hwnd);
++        if (reason) {
++          // 只记录「大窗」的拒绝（≥640×360，且可见/非最小化），小窗口不刷日志。
++          if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
++            const RECT r = VisibleWindowRect(hwnd);
++            const long long a = (long long)(r.right - r.left) * (r.bottom - r.top);
++            if (a >= 640LL * 360 && a > c->rejectedArea) {
++              c->rejected = hwnd;
++              c->rejectedArea = a;
++              c->rejectedReason = reason;
++            }
++          }
++          return TRUE;
++        }
+         const RECT r = VisibleWindowRect(hwnd);
+         const long long a = (long long)(r.right - r.left) * (r.bottom - r.top);
+         if (a > c->area) {
+@@ -284,6 +402,7 @@
+         return TRUE;
+       },
+       reinterpret_cast<LPARAM>(&st));
++  if (st.rejected) LogAutoCandidateReject(st.rejected, st.rejectedReason);
+   return st.best;
+ }
+ 
+@@ -427,6 +546,10 @@
+ static bool g_skip_mutex = false;
+ static bool g_plain_copy = false;  // DDA 调试：copy 目标写 plain_tex_ 而不是共享纹理
+ static bool g_capture_wgc = false;    // true = Windows Graphics Capture 窗口级采集
++// [autotarget-fix] 用户配置的 capture 偏好（wgc/dda）：SaveConfig 只写这个，**不写**运行期回退后的
++// g_capture_wgc。否则 WGC 失败→DDA 后按一下 F（SaveConfig）就把 capture=dda 持久化 → 重启永远 DDA、
++// auto-target 失效（18:03:57 的现场就是如此）。回退只是本次运行的临时状态。
++static bool g_capture_pref_wgc = false;
+ static int g_present = 0;             // 0=FIFO 1=IMMEDIATE 2=MAILBOX
+ static bool g_diag = false;           // diag=1：只采集不渲染/不呈现（隔离诊断）
+ static bool g_bench = false;          // bench=1：只跑 IFRNet 离线基准后退出
+@@ -481,7 +604,10 @@
+     else if (wcscmp(line, L"copy") == 0) g_skip_copy = v == 0;
+     else if (wcscmp(line, L"mutex") == 0) g_skip_mutex = v == 0;
+     else if (wcscmp(line, L"plaincopy") == 0) g_plain_copy = v != 0;
+-    else if (wcscmp(line, L"capture") == 0) g_capture_wgc = wcscmp(val, L"wgc") == 0;
++    else if (wcscmp(line, L"capture") == 0) {
++      g_capture_wgc = wcscmp(val, L"wgc") == 0;
++      g_capture_pref_wgc = g_capture_wgc;  // [autotarget-fix] 用户偏好（SaveConfig 只写这个）
++    }
+     else if (wcscmp(line, L"diag") == 0) g_diag = v != 0;
+     else if (wcscmp(line, L"bench") == 0) g_bench = v != 0;
+     else if (wcscmp(line, L"lag") == 0) { if (v >= 1 && v <= 8) g_lag = v; }
+@@ -516,7 +642,8 @@
+   fwprintf(f, L"copy=%d\n", g_skip_copy ? 0 : 1);
+   fwprintf(f, L"mutex=%d\n", g_skip_mutex ? 0 : 1);
+   fwprintf(f, L"plaincopy=%d\n", g_plain_copy ? 1 : 0);
+-  fwprintf(f, L"capture=%ls\n", g_capture_wgc ? L"wgc" : L"dda");
++  // [autotarget-fix] 只写用户配置的偏好，不写运行期回退（DDA fallback）后的 g_capture_wgc。
++  fwprintf(f, L"capture=%ls\n", g_capture_pref_wgc ? L"wgc" : L"dda");
+   fwprintf(f, L"diag=%d\n", g_diag ? 1 : 0);
+   fwprintf(f, L"bench=%d\n", g_bench ? 1 : 0);
+   fwprintf(f, L"present=%ls\n", g_present == 1 ? L"immediate" : (g_present == 2 ? L"mailbox" : L"fifo"));
+@@ -1371,13 +1498,22 @@
+   if (opt.enable_ifnet) g_ifnet = true;
+   if (opt.no_npu) g_npu = false;
+   if (opt.enable_npu) g_npu = true;
+-  if (opt.capture == 1) g_capture_wgc = true;
+-  else if (opt.capture == 0) g_capture_wgc = false;
++  if (opt.capture == 1) { g_capture_wgc = true; g_capture_pref_wgc = true; }
++  else if (opt.capture == 0) { g_capture_wgc = false; g_capture_pref_wgc = false; }
+   if (!opt.window.empty()) g_window_title = opt.window;
+   // [auto] 自动跟随前景游戏窗口：默认开；XMX_AUTO_TARGET=0（或 off/false）关，=1 强开（覆盖 config auto=0）。
+   g_auto_target = EnvFlag("XMX_AUTO_TARGET", g_auto_target);
+   Logf("[auto] 自动跟随前景游戏窗口: %s（候选=可见/非最小化/非我方/非排除 + 全屏或面积≥屏60%%；稳定≥1.0s 才切）",
+        g_auto_target ? "开启" : "关闭");
++  // [autotarget-fix] 测试可调：WGC 失败窗口的黑名单 TTL（默认 60s）。
++  g_autoBadTtlSec = std::clamp(EnvInt("XMX_AUTOTARGET_BAD_TTL_MS", 60000) / 1000.0, 0.5, 600.0);
++  if (g_auto_target && !g_capture_wgc) {
++    // [autotarget-fix] DDA 模式下 auto-target 不生效（auto_tick 只在 WGC 模式跑）→ 启动时明确提示。
++    Logf("[auto] 注意：当前 capture=dda（%s）→ 自动跟随前景游戏只在 WGC 模式生效；"
++         "把 config.ini 的 capture 改成 wgc 再重启即可（本修复起不再把回退后的 dda 写回配置）",
++         g_capture_pref_wgc ? "配置是 wgc，但本会话 WGC 初始化失败临时回退 DDA"
++                            : "配置 capture=dda");
++  }
+ 
+   // GUI 子系统没有控制台，日志一律写文件；带 --console 时可以另开一个
+   if (!opt.show_console || GetConsoleWindow() == nullptr) {
+@@ -1511,8 +1647,9 @@
+   if (g_capture_wgc && target_window) {
+     if (capture.InitWgc(adapter.Get(), target_window)) {
+       capture_ok = true;
++      g_autoLastGoodTarget = target_window;  // [autotarget-fix] 记录「上一次好目标」
+     } else {
+-      Logf("[main] WGC 初始化失败，退回桌面复制采集");
++      Logf("[main] WGC 初始化失败，退回桌面复制采集（仅本次运行；config 的 capture 偏好保持 wgc）");
+       capture.Shutdown();  // [resize] 清掉 InitWgc 失败时留下的半成品（否则旧 WGC 会话/设备会带到 DDA 路径）
+     }
+   }
+@@ -1889,7 +2026,7 @@
+   // 据此重建会让 WGC Init 拿不到合理尺寸 → 重试失败 → 误回退 DDA 全屏。等窗口恢复可见后再重建。
+   auto targetWindowUsable = [&]() -> bool {
+     return target_window && IsWindow(target_window) && IsWindowVisible(target_window) &&
+-           !IsIconic(target_window);
++           !IsIconic(target_window) && !IsAutoTargetBlacklisted(target_window);
+   };
+   // [selftest/调试] XMX_TEST_REBUILD_AT=<秒>[,<秒>...]：到点各强制走一次 rebuild_for_resize
+   // （WGC 测试窗口拿不到权限 → DDA 下验证 Shutdown→Init 重入；多个时刻可验证重复重建）
+@@ -1938,6 +2075,17 @@
+   int poolHealN = 0;
+   double testPoolExhaustAt = -1.0;
+   if (const char* e = std::getenv("XMX_TEST_POOL_EXHAUST_AT")) testPoolExhaustAt = std::atof(e);
++  // ---- [auto] 自动跟随状态（提前声明：rebuild_for_resize 的 WGC 失败重选路径也要用到）----
++  double autoLastTickT = 0.0;
++  HWND autoCand = nullptr;          // 正在观察的前景游戏候选
++  double autoCandSince = 0.0;
++  double autoBadSince = 0.0;        // 当前 target 连续不可用（最小化/隐藏）的起点
++  bool autoWaiting = false;         // 无可用目标：暂停抓帧，等新游戏候选（0.5s 巡检）
++  constexpr double kAutoHoldSec = 1.0;      // 前景游戏连续稳定多久才切
++  constexpr double kAutoBadGraceSec = 2.0;  // 目标最小化/隐藏多久算失效
++  // [autotarget-fix 测试钩子] XMX_AUTOTARGET_TEST_WGC_FAIL=1：rebuild_for_resize 里第一次 InitWgc
++  // 假装失败（不真的调 WGC）→ 验证失败→拉黑→重选→回上个好目标/等待候选，不 20 连试、不回退 DDA。
++  bool testWgcFailArmed = EnvFlag("XMX_AUTOTARGET_TEST_WGC_FAIL", false);
+   auto rebuild_for_resize = [&](const char* why) -> bool {
+     const double tRebuildStart = NowSeconds();
+     lastResizeT = tRebuildStart;
+@@ -1959,20 +2107,85 @@
+     bool ok = false;
+     bool ddaFallback = false;
+     if (g_capture_wgc) {
+-      // 窗口样式切换瞬间 CreateForWindow 可能短暂失败 → 重试最多 ~2s。
+-      // 每次失败先 Shutdown：清掉这次 InitWgc/InitZeroCopy 留下的半成品（旧会话/帧池/设备），
+-      // 否则下一次重试会覆盖成员指针 → 泄漏 + 旧 WGC 会话还活着。
+-      for (int attempt = 0; attempt < 20 && !ok; ++attempt) {
+-        if (attempt) {
+-          Sleep(100);
+-          capture.Shutdown();
+-        }
+-        ok = capture.InitWgc(adapter.Get(), target_window);
++      // [autotarget-fix] 不再「同 hwnd 20 连试 → 盲回退 DDA」：18:02 现场里 CreateForWindow
++      // 0x80070057 对幽灵窗连败 16+ 次（+ 零拷贝发现 12s）→ 19.40s 后切 DDA 且目标仍是幽灵窗
++      // → 失焦暂停，F 也救不回。现在：InitWgc 一次失败 → 立刻拉黑该 hwnd（默认 60s）→ 重新选目标
++      //（上次好目标 → 前景合法候选 → 最大合法候选）→ 再试；一次重建最多换 3 个目标（round<4）。
++      // 全失败 → 暂停等候选（不切 DDA）；黑名单 TTL 过期后 auto_tick 会再试同一窗口。
++      // 每次失败 First Shutdown：清掉 InitWgc/InitZeroCopy 留下的半成品（旧会话/帧池/设备）。
++      for (int round = 0; round < 4 && target_window; ++round) {
++        if (testWgcFailArmed) {
++          testWgcFailArmed = false;
++          Logf("[auto][test] XMX_AUTOTARGET_TEST_WGC_FAIL：本次 InitWgc 强制失败 hwnd=%p",
++               (void*)target_window);
++          ok = false;
++        } else {
++          ok = capture.InitWgc(adapter.Get(), target_window);
++        }
++        if (ok) {
++          g_autoLastGoodTarget = target_window;
++          break;
++        }
++        capture.Shutdown();
++        const unsigned chr = capture.last_create_for_window_hr();
++        Logf("[auto] WGC InitWgc 失败 → 拉黑 hwnd=%p \"%ls\"（cls=%ls proc=%ls，CreateForWindow hr=0x%08X，TTL %.0fs）",
++             (void*)target_window, WindowTitle(target_window).c_str(),
++             WindowClass(target_window).c_str(), ProcessName(target_window).c_str(), chr,
++             g_autoBadTtlSec);
++        MarkAutoTargetBad(target_window);
++        // 重新选目标：① 上一个好目标（还在、仍是合法候选、未被拉黑）
++        //             ② 当前前景合法候选        ③ 最大合法候选（候选判定已含黑名单）
++        HWND alt = nullptr;
++        const char* altWhy = "";
++        if (g_autoLastGoodTarget && g_autoLastGoodTarget != target_window &&
++            IsGameWindowCandidate(g_autoLastGoodTarget)) {
++          alt = g_autoLastGoodTarget;
++          altWhy = "回上一个好目标";
++        }
++        if (!alt) {
++          HWND fgNow = GetForegroundWindow();
++          if (fgNow && fgNow != target_window && IsGameWindowCandidate(fgNow)) {
++            alt = fgNow;
++            altWhy = "前景合法候选";
++          }
++        }
++        if (!alt) {
++          HWND pk = PickGameWindowCandidate(target_window);
++          if (pk) {
++            alt = pk;
++            altWhy = "最大合法候选";
++          }
++        }
++        if (!alt) break;
++        Logf("[auto] WGC 失败后重新选目标（%s）: \"%ls\" cls=%ls proc=%ls hwnd=%p", altWhy,
++             WindowTitle(alt).c_str(), WindowClass(alt).c_str(), ProcessName(alt).c_str(),
++             (void*)alt);
++        target_window = alt;
++        // 换目标要清「同尺寸重建」防抖，否则同尺寸目标的 retryBlocked 会挡住重建
++        lastRebuildWrW = 0;
++        lastRebuildWrH = 0;
++        sameWrRebuilds = 0;
++        autoCand = nullptr;
++        autoCandSince = 0.0;
++        autoBadSince = 0.0;
+       }
+       if (!ok) {
+-        Logf("[resize] WGC 重建失败 → 回退桌面复制采集（DDA）");
++        if (g_auto_target) {
++          // 所有候选都不可采集 → 暂停抓帧等候选（auto_tick 0.5s 巡检；TTL 过期后自动重试该窗）
++          autoWaiting = true;
++          autoCand = nullptr;
++          autoCandSince = 0.0;
++          autoBadSince = 0.0;
++          Logf("[auto] WGC 重建失败：已拉黑本次目标（TTL %.0fs），暂无其他合法候选 → 暂停抓帧等待"
++               "（不进入 DDA 回退；耗时 %.2f s）",
++               g_autoBadTtlSec, NowSeconds() - tRebuildStart);
++          stats.SetText(L"xmx-framegen\n等待游戏窗口…\nWGC 目标不可用（已临时拉黑）\n"
++                        L"把游戏切到前台会自动重试（Ctrl+Alt+Q 退出）");
++          return false;
++        }
++        Logf("[resize] WGC 重建失败 → 回退桌面复制采集（DDA；仅本次运行，config 的 capture 偏好保持 wgc）");
+         capture.Shutdown();
+-        g_capture_wgc = false;
++        g_capture_wgc = false;  // 仅本次运行的临时回退；SaveConfig 写 g_capture_pref_wgc
+         ddaFallback = true;
+       }
+     }
+@@ -2075,13 +2288,7 @@
+   // 新游戏可能与旧游戏同尺寸（1922×1119）→ 切换前必须清 lastRebuildWrW/H 与 sameWrRebuilds，
+   // 否则「同尺寸最多重建 2 次」的 retryBlocked 会挡住自动切换（同尺寸还不满足 geomMismatch）。
+   // 关：XMX_AUTO_TARGET=0 或 config auto=0。
+-  double autoLastTickT = 0.0;
+-  HWND autoCand = nullptr;          // 正在观察的前景游戏候选
+-  double autoCandSince = 0.0;
+-  double autoBadSince = 0.0;        // 当前 target 连续不可用（最小化/隐藏）的起点
+-  bool autoWaiting = false;         // 目标失效且暂无新游戏候选：暂停抓帧，等新游戏（0.5s 巡检）
+-  constexpr double kAutoHoldSec = 1.0;      // 前景游戏连续稳定多久才切
+-  constexpr double kAutoBadGraceSec = 2.0;  // 目标最小化/隐藏多久算失效
++  // （状态变量已提前到 rebuild_for_resize 之前声明——WGC 失败重选路径要设置 autoWaiting。）
+ 
+   auto auto_switch_to = [&](HWND nw, const char* why) -> bool {
+     const HWND old = target_window;
+@@ -2117,6 +2324,13 @@
+       autoBadSince = 0.0;
+       if (autoWaiting) {
+         autoWaiting = false;
++        if (!capture.valid()) {
++          // [autotarget-fix] WGC 失败后 capture 已 Shutdown：不能只清标志就继续 Grab（空采集）→
++          // 重建同一 target（黑名单 TTL 过期 / 窗口恢复后走这里）。
++          Logf("[auto] 目标窗口恢复可用（capture 已关闭）→ 重建 WGC 后继续采集");
++          if (!auto_switch_to(target_window, "等待后目标恢复→重建 WGC")) return false;
++          return true;
++        }
+         Logf("[auto] 原目标窗口恢复可用，继续采集");
+       }
+     } else if (autoBadSince <= 0.0) {
+@@ -2137,6 +2351,10 @@
+         }
+       }
+     } else {
++      if (fg && fg != target_window) {
++        const wchar_t* why = GameWindowCandidateRejectReason(fg);
++        if (why) LogAutoCandidateReject(fg, why);
++      }
+       autoCand = nullptr;
+       autoCandSince = 0.0;
+     }
+@@ -2290,6 +2508,13 @@
+     if (!running) break;
+     sumPeek += NowSeconds() - tIter0;
+     // [batch-a-4] 重建重试门：先只泵消息/等待，跳过采集与渲染，避免用半死的 renderer/capture
++    // [autotarget-fix] WGC 失败 → autoWaiting（capture 已 Shutdown，等候选 / 黑名单过期）：
++    //   调用方仍会 set rebuild_due=true；此时不要走「重建重试」指数退避（会反复 rebuild 空目标，
++    //   12 次后退出）。清掉它，交给下面 autoWaiting 分支的 auto_tick 处理。
++    if (rebuild_due && g_auto_target && autoWaiting) {
++      rebuild_due = false;
++      rebuild_fails = 0;
++    }
+     if (rebuild_due) {
+       const double tn = NowSeconds();
+       if (tn >= t_rebuild_retry) {
+@@ -2614,6 +2839,11 @@
+       rel_n = w;
+     }
+     sumRel += NowSeconds() - tRel0;
++
++    // [autotarget-fix] 本轮 rebuild 失败 → autoWaiting（capture 已 Shutdown）。必须立刻回到循环顶的
++    // autoWaiting 分支；否则会继续拿空 capture 调 Grab → 打出「采集失效，尝试重建」→
++    // capture.Recreate()（DDA 路径，device_ 为空）失败 → 「重建失败，退出」。
++    if (autoWaiting) continue;
+ 
+     // ---- 异步流水线：抓一帧 → 渲染 g_lag 帧之前抓的那一帧 ----
+     // 槽位按「抓到第几帧」推进（pipeK 只在抓帧成功时 +1），
+@@ -3526,7 +3756,8 @@
+         autoSwitched = auto_tick(zNow);
+       }
+       // WGC：覆盖层跟随目标窗口的位置（移动）与尺寸（[resize] 无边框切换/缩放 → 重建）
+-      if (!autoSwitched && g_capture_wgc && target_window && IsWindow(target_window)) {
++      if (!autoSwitched && !autoWaiting && g_capture_wgc && target_window &&
++          IsWindow(target_window)) {
+         const RECT wr = VisibleWindowRect(target_window);
+         RECT cur{};
+         GetWindowRect(hwnd, &cur);

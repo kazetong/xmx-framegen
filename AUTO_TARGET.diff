@@ -1,0 +1,332 @@
+--- xmx-framegen/src/main.cpp
++++ xmx-framegen-auto/src/main.cpp
+@@ -149,26 +149,37 @@
+ }
+ 
+ static bool IsExcludedWindow(HWND h) {
+-  wchar_t cls[64]{};
+-  GetClassNameW(h, cls, 64);
+-  static const wchar_t* kExcluded[] = {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"Progman",
+-                                       L"WorkerW", L"ApplicationFrameWindow", L"IslandWindow",
+-                                       L"Windows.UI.Core.CoreWindow", L"XmxFgStats",
+-                                       L"MultitaskingViewFrame", L"ForegroundStaging",
+-                                       L"TaskListThumbnailWnd"};
+-  for (auto* e : kExcluded) {
+-    if (wcscmp(cls, e) == 0) return true;
+-  }
+-  // 系统外壳 / 覆盖层进程，不可能是要插帧的游戏
++  wchar_t cls[128]{};
++  GetClassNameW(h, cls, 128);
++  // [auto] 类名按「片段」匹配：Chrome_WidgetWin_1（Electron/浏览器）、Windows.UI.Core.CoreWindow（UWP）、
++  // Qt5QWindowIcon（Qt 应用）、XamlExplorerHostIslandWindow_WASDK、TaskManagerWindow… 都不是游戏。
++  // 注意：绝区零/RE9 是 UnityWndClass / 带标题的窗口化游戏，不含这些片段 —— 不能按「有 caption」排除。
++  static const wchar_t* kExcludedClassSub[] = {
++      L"Chrome_WidgetWin", L"ApplicationFrameWindow", L"Windows.UI.Core", L"Shell_TrayWnd",
++      L"Shell_SecondaryTrayWnd", L"Progman", L"WorkerW", L"IslandWindow", L"TaskManagerWindow",
++      L"Qt", L"XmxFgStats", L"MultitaskingViewFrame", L"ForegroundStaging",
++      L"TaskListThumbnailWnd", L"XamlExplorerHostIslandWindow", L"NarratorHelperWindow",
++      L"ThumbnailDeviceHelperWnd", L"EdgeUiInputTopWndClass", L"DummyDWMListenerWindow"};
++  for (auto* e : kExcludedClassSub) {
++    if (wcsstr(cls, e) != nullptr) return true;
++  }
++  // [auto] 系统外壳 / 浏览器 / 游戏平台 / 系统工具 / OSD 覆盖层进程（小写，按片段匹配），不是要插帧的游戏。
+   const std::wstring proc = ProcessName(h);
+   static const wchar_t* kProcExcluded[] = {
+-      L"explorer.exe",       L"clicktodo.exe",   L"textinputhost.exe",
+-      L"applicationframehost.exe", L"systemsettings.exe", L"searchhost.exe",
+-      L"startmenuexperiencehost.exe", L"shellexperiencehost.exe", L"lockapp.exe",
+-      L"dwm.exe",            L"shelldllhost.exe",
+-      L"widgets.exe",        L"widgetservice.exe", L"screenclippinghost.exe"};
++      L"explorer.exe",             L"clicktodo.exe",            L"textinputhost.exe",
++      L"applicationframehost.exe", L"systemsettings.exe",       L"searchhost.exe",
++      L"searchindexer.exe",        L"startmenuexperiencehost.exe",
++      L"shellexperiencehost.exe",  L"lockapp.exe",              L"dwm.exe",
++      L"shelldllhost.exe",         L"widgets.exe",              L"widgetservice.exe",
++      L"screenclippinghost.exe",   L"deepseek harness.exe",     L"msedge.exe",
++      L"msedgewebview2.exe",       L"chrome.exe",               L"firefox.exe",
++      L"steam.exe",                L"steamwebhelper.exe",       L"steamservice.exe",
++      L"taskmgr.exe",              L"mcmosdinfo.exe",           L"rtkuwp.exe",
++      L"intelgraphicsoftware",     L"dsatray.exe",              L"dsaservice.exe",
++      L"msi center",               L"gamebar.exe",              L"gamebarpresencewriter.exe",
++      L"narrator.exe"};
+   for (auto* e : kProcExcluded) {
+-    if (proc == e) return true;
++    if (proc.find(e) != std::wstring::npos) return true;
+   }
+   return false;
+ }
+@@ -194,6 +205,56 @@
+   const RECT& m = mi.rcMonitor;
+   return r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 &&
+          r.bottom >= m.bottom - 2;
++}
++
++// [auto] 自动跟随前景游戏窗口的「游戏候选」判定：
++//   可见、非最小化、非我方、不在排除列表（类名/进程名，见 IsExcludedWindow）；DWM 未 cloak；
++//   盖满所在显示器 或 可见面积 ≥ 显示器面积的 60%。
++static bool IsGameWindowCandidate(HWND h) {
++  if (!h || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h)) return false;
++  if (IsOurWindow(h) || IsExcludedWindow(h)) return false;
++  // 被 DWM cloak（隐藏）的 UWP 后台窗口：IsWindowVisible 仍为 true，但用户看不见 → 不是候选。
++  DWORD cloaked = 0;
++  if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
++      cloaked != 0)
++    return false;
++  const RECT r = VisibleWindowRect(h);
++  const long long w = static_cast<long long>(r.right - r.left);
++  const long long hh = static_cast<long long>(r.bottom - r.top);
++  if (w < 640 || hh < 360) return false;
++  if (IsFullscreenWindow(h, r)) return true;
++  MONITORINFO mi{};
++  mi.cbSize = sizeof(mi);
++  if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) return false;
++  const long long mw = static_cast<long long>(mi.rcMonitor.right - mi.rcMonitor.left);
++  const long long mh = static_cast<long long>(mi.rcMonitor.bottom - mi.rcMonitor.top);
++  if (mw <= 0 || mh <= 0) return false;
++  // ≥ 屏 60%（整数运算；绝区零窗口化 1922×1119 在 1920×1080 屏上 ≈ 104%）
++  return w * hh * 10 >= mw * mh * 6;
++}
++
++// [auto] 在所有顶层窗口里挑面积最大的「游戏候选」。
++// 不要求标题非空：绝区零等 Unity 游戏的窗口标题是空串，旧 PickLargestVisibleWindow 会漏掉。
++static HWND PickGameWindowCandidate(HWND skip = nullptr) {
++  struct Ctx {
++    HWND skip;
++    HWND best;
++    long long area;
++  } st{skip, nullptr, 0};
++  EnumWindows(
++      [](HWND hwnd, LPARAM lp) -> BOOL {
++        auto* c = reinterpret_cast<Ctx*>(lp);
++        if (hwnd == c->skip || !IsGameWindowCandidate(hwnd)) return TRUE;
++        const RECT r = VisibleWindowRect(hwnd);
++        const long long a = (long long)(r.right - r.left) * (r.bottom - r.top);
++        if (a > c->area) {
++          c->area = a;
++          c->best = hwnd;
++        }
++        return TRUE;
++      },
++      reinterpret_cast<LPARAM>(&st));
++  return st.best;
+ }
+ 
+ static HWND FindTargetWindow(const std::wstring& query) {
+@@ -334,6 +395,9 @@
+ static bool g_bench = false;          // bench=1：只跑 IFRNet 离线基准后退出
+ static int g_lag = 2;                 // 流水线滞后帧数（越小延迟越低，但要盖得住拷贝延迟）
+ static std::wstring g_window_title;   // 目标窗口标题片段（空=自动选最大的前台可见窗口）
++// [auto] 自动跟随前景游戏窗口：默认开；XMX_AUTO_TARGET=0 或 config auto=0 关。
++// window=（以及 --window）只作「初始提示」：开局匹配到就先用它；之后前景换成别的游戏 → 自动切过去。
++static bool g_auto_target = true;
+ 
+ // 由热键/托盘置位、主循环消费
+ static volatile bool g_toggle_fg = false;
+@@ -384,6 +448,7 @@
+     else if (wcscmp(line, L"diag") == 0) g_diag = v != 0;
+     else if (wcscmp(line, L"bench") == 0) g_bench = v != 0;
+     else if (wcscmp(line, L"lag") == 0) { if (v >= 1 && v <= 8) g_lag = v; }
++    else if (wcscmp(line, L"auto") == 0) g_auto_target = v != 0;
+     else if (wcscmp(line, L"present") == 0) {
+       g_present = wcscmp(val, L"immediate") == 0 ? 1 : (wcscmp(val, L"mailbox") == 0 ? 2 : 0);
+     }
+@@ -419,6 +484,7 @@
+   fwprintf(f, L"bench=%d\n", g_bench ? 1 : 0);
+   fwprintf(f, L"present=%ls\n", g_present == 1 ? L"immediate" : (g_present == 2 ? L"mailbox" : L"fifo"));
+   fwprintf(f, L"lag=%d\n", g_lag);
++  fwprintf(f, L"auto=%d\n", g_auto_target ? 1 : 0);
+   if (!g_window_title.empty()) fwprintf(f, L"window=%ls\n", g_window_title.c_str());
+   fclose(f);
+ }
+@@ -655,6 +721,10 @@
+   if (opt.capture == 1) g_capture_wgc = true;
+   else if (opt.capture == 0) g_capture_wgc = false;
+   if (!opt.window.empty()) g_window_title = opt.window;
++  // [auto] 自动跟随前景游戏窗口：默认开；XMX_AUTO_TARGET=0（或 off/false）关，=1 强开（覆盖 config auto=0）。
++  g_auto_target = EnvFlag("XMX_AUTO_TARGET", g_auto_target);
++  Logf("[auto] 自动跟随前景游戏窗口: %s（候选=可见/非最小化/非我方/非排除 + 全屏或面积≥屏60%%；稳定≥1.0s 才切）",
++       g_auto_target ? "开启" : "关闭");
+ 
+   // GUI 子系统没有控制台，日志一律写文件；带 --console 时可以另开一个
+   if (!opt.show_console || GetConsoleWindow() == nullptr) {
+@@ -718,8 +788,20 @@
+   // WGC 窗口级采集：选目标窗口（找不到就等待；等待期间监控面板/热键/托盘都已可用）
+   if (g_capture_wgc) {
+     auto try_pick = [&]() -> HWND {
+-      if (!g_window_title.empty()) return FindTargetWindow(g_window_title);
++      // [auto] window= 只是「初始提示」：命中就先用它（开局挑选逻辑不变）；
++      // 自动模式下匹配不到时继续按当前前景游戏 / 最大游戏候选选，不再死等 window=。
++      if (!g_window_title.empty()) {
++        if (HWND w = FindTargetWindow(g_window_title)) return w;
++        if (!g_auto_target) return nullptr;
++      }
+       HWND fg = GetForegroundWindow();
++      if (g_auto_target) {
++        // 自动模式：只认「游戏候选」（排除浏览器/系统 UI/覆盖层等非游戏窗口）；
++        // 前景不是游戏（例如刚启动时焦点在 DSH）→ 退到最大的游戏候选窗口。
++        if (fg && IsGameWindowCandidate(fg)) return fg;
++        return PickGameWindowCandidate();
++      }
++      // 非自动：保持旧逻辑（前景任意大窗口 → 最大的可见窗口）。
+       if (fg && IsWindowVisible(fg) && !IsIconic(fg) && !IsOurWindow(fg) &&
+           !IsExcludedWindow(fg)) {
+         const RECT r = VisibleWindowRect(fg);
+@@ -1111,6 +1193,103 @@
+     return true;
+   };
+ 
++  // ---- [auto] 自动跟随前景游戏窗口（0.5s 巡检；只在 WGC 模式生效）----
++  // 规则：GetForegroundWindow() 连续 ≥1.0s（~2–3 个 0.5s tick，防 alt-tab 抖动）都是「游戏候选」
++  //       且与当前 target 不同 → target_window=新 hwnd，走 rebuild_for_resize 同一路径重建
++  //       （capture.Shutdown→InitWgc 新窗口→renderer 重建→overlay 到新窗口 rect）。
++  //       当前 target 关掉 / 最小化·隐藏 ≥2s → 重新选（稳定前景候选 → 最大游戏候选窗口）。
++  // 新游戏可能与旧游戏同尺寸（1922×1119）→ 切换前必须清 lastRebuildWrW/H 与 sameWrRebuilds，
++  // 否则「同尺寸最多重建 2 次」的 retryBlocked 会挡住自动切换（同尺寸还不满足 geomMismatch）。
++  // 关：XMX_AUTO_TARGET=0 或 config auto=0。
++  double autoLastTickT = 0.0;
++  HWND autoCand = nullptr;          // 正在观察的前景游戏候选
++  double autoCandSince = 0.0;
++  double autoBadSince = 0.0;        // 当前 target 连续不可用（最小化/隐藏）的起点
++  bool autoWaiting = false;         // 目标失效且暂无新游戏候选：暂停抓帧，等新游戏（0.5s 巡检）
++  constexpr double kAutoHoldSec = 1.0;      // 前景游戏连续稳定多久才切
++  constexpr double kAutoBadGraceSec = 2.0;  // 目标最小化/隐藏多久算失效
++
++  auto auto_switch_to = [&](HWND nw, const char* why) -> bool {
++    const HWND old = target_window;
++    Logf("[auto] 目标窗口切换: \"%ls\" → \"%ls\"（cls=%ls proc=%ls hwnd=%p；%s）",
++         WindowTitle(old).c_str(), WindowTitle(nw).c_str(), WindowClass(nw).c_str(),
++         ProcessName(nw).c_str(), (void*)nw, why);
++    target_window = nw;
++    autoCand = nullptr;
++    autoCandSince = 0.0;
++    autoBadSince = 0.0;
++    autoWaiting = false;
++    // 清掉「同尺寸重建」防抖状态 + resize 限频计时：新窗口立刻重建，不被旧窗口的计数挡住。
++    lastRebuildWrW = 0;
++    lastRebuildWrH = 0;
++    sameWrRebuilds = 0;
++    lastResizeT = 0.0;
++    // 上一目标的帧时序状态（rebuild_for_resize 里还会统一清一遍）
++    last_rendered_src_ts = 0;
++    last_rendered_slot = -1;
++    if (!rebuild_for_resize(why)) {
++      Logf("[auto] 目标窗口切换重建失败: hwnd=%p（等下一轮 0.5s 巡检重试）", (void*)nw);
++      return false;
++    }
++    return true;
++  };
++
++  auto auto_tick = [&](double now) -> bool {
++    if (!g_auto_target || !g_capture_wgc) return false;
++    // 当前 target 是否还可用：IsWindow false = 立刻失效；最小化/隐藏 = 连续 2s 算「很久」。
++    const bool alive = target_window && IsWindow(target_window);
++    const bool usable = targetWindowUsable();
++    if (usable) {
++      autoBadSince = 0.0;
++      if (autoWaiting) {
++        autoWaiting = false;
++        Logf("[auto] 原目标窗口恢复可用，继续采集");
++      }
++    } else if (autoBadSince <= 0.0) {
++      autoBadSince = now;
++    }
++    const bool badLong = autoBadSince > 0.0 && now - autoBadSince >= kAutoBadGraceSec;
++
++    // 前景游戏候选：换了一个就重新计时；不是游戏候选（DSH/浏览器/桌面…）就清空观察。
++    HWND fg = GetForegroundWindow();
++    if (fg && IsGameWindowCandidate(fg)) {
++      if (fg != autoCand) {
++        autoCand = fg;
++        autoCandSince = now;
++        if (fg != target_window) {
++          Logf("[auto] 前景游戏候选: \"%ls\" cls=%ls proc=%ls hwnd=%p → 稳定 %.1fs 后切换",
++               WindowTitle(fg).c_str(), WindowClass(fg).c_str(), ProcessName(fg).c_str(),
++               (void*)fg, kAutoHoldSec);
++        }
++      }
++    } else {
++      autoCand = nullptr;
++      autoCandSince = 0.0;
++    }
++    const bool candStable = autoCand && (now - autoCandSince >= kAutoHoldSec);
++
++    // 1) 稳定 ≥1s 的新前景游戏 → 切换。
++    if (candStable && autoCand != target_window) {
++      if (auto_switch_to(autoCand, "前景游戏窗口")) return true;
++    }
++    // 2) 当前 target 失效（关掉 / 最小化很久）→ 重新选：前景游戏候选优先，否则最大的游戏候选。
++    if (!alive || badLong) {
++      HWND alt = (fg && IsGameWindowCandidate(fg)) ? fg : PickGameWindowCandidate(target_window);
++      if (alt && alt != target_window) {
++        if (auto_switch_to(alt, alive ? "原目标最小化很久→重新选" : "原目标已关闭→重新选"))
++          return true;
++      }
++      if (!autoWaiting) {
++        autoWaiting = true;
++        Logf("[auto] 目标窗口失效（%s），暂无新的游戏候选 → 暂停抓帧，等待游戏窗口出现（0.5s 巡检）",
++             alive ? "最小化/隐藏≥2s" : "已关闭");
++        stats.SetText(L"xmx-framegen\n等待游戏窗口…\n把游戏切到前台会自动开始（Ctrl+Alt+Q 退出）");
++      }
++      return false;
++    }
++    return false;
++  };
++
+   MSG msg{};
+   bool running = true;
+   while (running) {
+@@ -1164,6 +1343,20 @@
+       }
+       Sleep(10);
+       continue;
++    }
++
++    // [auto] 目标失效且暂无新游戏候选：暂停抓帧/渲染，每 0.5s 巡检等游戏窗口（不空转烧 CPU）。
++    // auto_tick 里找到候选 → auto_switch_to → rebuild_for_resize（blocking）→ autoWaiting=false。
++    if (autoWaiting) {
++      const double tWaitNow = NowSeconds();
++      if (tWaitNow - autoLastTickT >= 0.5) {
++        autoLastTickT = tWaitNow;
++        auto_tick(tWaitNow);
++      }
++      if (autoWaiting) {
++        Sleep(10);
++        continue;
++      }
+     }
+ 
+     // 正常播放期间也要定时刷新监视面板（之前只在切开关时刷新，面板一直是空的）
+@@ -1638,8 +1831,16 @@
+     const double tZ0 = zNow;
+     if (zNow - lastZOrder > 0.5) {
+       lastZOrder = zNow;
++      // [auto] 自动跟随前景游戏窗口：每 0.5s 看一次前景；稳定 ≥1.0s 且与当前 target 不同 → 切换+重建。
++      // auto_switch_to 里会清 lastRebuildWrW/H/sameWrRebuilds/lastResizeT（同尺寸也能重建），
++      // 并在 rebuild_for_resize 内重置全部帧时序状态；本 tick 不再做 geom 判断，避免同 tick 打架。
++      bool autoSwitched = false;
++      if (g_auto_target && g_capture_wgc && !autoWaiting && zNow - autoLastTickT >= 0.5) {
++        autoLastTickT = zNow;
++        autoSwitched = auto_tick(zNow);
++      }
+       // WGC：覆盖层跟随目标窗口的位置（移动）与尺寸（[resize] 无边框切换/缩放 → 重建）
+-      if (g_capture_wgc && target_window && IsWindow(target_window)) {
++      if (!autoSwitched && g_capture_wgc && target_window && IsWindow(target_window)) {
+         const RECT wr = VisibleWindowRect(target_window);
+         RECT cur{};
+         GetWindowRect(hwnd, &cur);
+--- xmx-framegen/config.ini
++++ xmx-framegen-auto/config.ini
+@@ -12,4 +12,5 @@
+ capture=dda
+ present=fifo
+ lag=2
++auto=1
+ bench=0
+--- xmx-framegen/release/config.ini
++++ xmx-framegen-auto/release/config.ini
+@@ -12,4 +12,5 @@
+ capture=wgc
+ present=fifo
+ lag=2
++auto=1
+ window=RESIDENT EVIL

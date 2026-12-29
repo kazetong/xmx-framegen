@@ -1,0 +1,128 @@
+#version 460
+// 光流装配：当前帧 -> 上一帧。
+//
+// XMX 路径（pc.pad != 0）：flow_match.comp 已完成三级搜索（含亚像素拟合），
+//   这里只把 uCoarse 的结果透传到 uFlowOut，交给 refine 做平滑。
+// 回退路径（pc.pad == 0，无 cooperative matrix 时）：8x8 块菱形搜索。
+//   cur 块的 16 个亮度预取进寄存器（原实现对每个候选重复采样 cur，省一半 fetch）。
+//
+// 输出半分辨率 RGBA16F（xy = 光流，单位全分辨率像素；zw = 自身光流，由 refine 填），
+// 与 interp.frag 的约定一致（prev_pos = p + f * (1 - t)）。
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D uPrev;
+layout(binding = 1) uniform sampler2D uCur;
+layout(binding = 3, rgba16f) uniform image2D uFlowOut;
+layout(binding = 4, rgba16f) uniform image2D uCoarse;
+
+layout(push_constant) uniform PC {
+  float t;
+  int use_flow;
+  int width;
+  int height;
+  float inv_width;
+  float inv_height;
+  int flow_div;
+  int pad;  // !=0 表示 binding 4 里有 XMX 多级搜索结果
+} pc;
+
+const int kBlock = 8;  // 半分辨率像素
+
+ivec2 g_maxp;
+float g_curL[16];  // 回退路径：cur 块 4x4 子采样亮度缓存
+ivec2 g_c0;
+
+float luma(sampler2D s, ivec2 p) {
+  p = clamp(p, ivec2(0), g_maxp);
+  vec3 c = texelFetch(s, p, 0).rgb;
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// 比较 cur 块（亮度已在 g_curL）与 prev 在「偏移 disp（全分辨率像素）」处的块
+float blockSad(ivec2 disp) {
+  const int step = 4;  // 4x4 子采样：间隔 4 个全分辨率像素
+  float s = 0.0;
+  int i = 0;
+  for (int j = 0; j < 4; ++j) {
+    for (int ii = 0; ii < 4; ++ii) {
+      float b = luma(uPrev, g_c0 + ivec2(ii, j) * step + disp);
+      s += abs(g_curL[i++] - b);
+    }
+  }
+  return s;
+}
+
+void main() {
+  ivec2 half_size = ivec2((pc.width + pc.flow_div - 1) / pc.flow_div,
+                          (pc.height + pc.flow_div - 1) / pc.flow_div);
+  const int d = pc.flow_div;
+  ivec2 block = ivec2(gl_GlobalInvocationID.xy) * kBlock;  // 半分辨率像素
+  if (block.x >= half_size.x || block.y >= half_size.y) return;
+  g_maxp = ivec2(pc.width - 1, pc.height - 1);
+
+  // ---- XMX 路径：透传（搜索已全部在 XMX 上完成，含亚像素） ----
+  if (pc.pad != 0) {
+    for (int yy = 0; yy < kBlock; ++yy) {
+      for (int xx = 0; xx < kBlock; ++xx) {
+        ivec2 p = block + ivec2(xx, yy);
+        if (p.x < half_size.x && p.y < half_size.y) {
+          vec2 f = imageLoad(uCoarse, p).xy;
+          imageStore(uFlowOut, p, vec4(f, 0.0, 0.0));
+        }
+      }
+    }
+    return;
+  }
+
+  // ---- 回退路径：菱形搜索 ----
+  // 块中心（全分辨率像素）
+  g_c0 = block * d + ivec2(d / 2);
+
+  {
+    int i = 0;
+    for (int j = 0; j < 4; ++j) {
+      for (int ii = 0; ii < 4; ++ii) {
+        g_curL[i++] = luma(uCur, g_c0 + ivec2(ii, j) * 4);
+      }
+    }
+  }
+
+  ivec2 best = ivec2(0);  // 半分辨率像素
+  float best_cost = blockSad(ivec2(0));
+
+  // 静止块：几乎无差别，直接 0（HUD/UI 不动的地方）
+  if (best_cost > 0.02f * 16.0f) {
+    // 细层：半分辨率网格，步长 16..1 个半分辨率像素
+    const int steps[5] = {16, 8, 4, 2, 1};
+    for (int si = 0; si < 5; ++si) {
+      const int st = steps[si];
+      for (int round = 0; round < 3; ++round) {
+        ivec2 cand[4] = {
+            best + ivec2(st, 0), best - ivec2(st, 0),
+            best + ivec2(0, st), best - ivec2(0, st)};
+        ivec2 nb = best;
+        float nc = best_cost;
+        for (int k = 0; k < 4; ++k) {
+          float c = blockSad(cand[k] * d);
+          if (c < nc) {
+            nc = c;
+            nb = cand[k];
+          }
+        }
+        if (nb == best) break;
+        best = nb;
+        best_cost = nc;
+      }
+    }
+  }
+
+  vec2 flow = vec2(best) * float(d);  // 全分辨率像素
+  for (int yy = 0; yy < kBlock; ++yy) {
+    for (int xx = 0; xx < kBlock; ++xx) {
+      ivec2 p = block + ivec2(xx, yy);
+      if (p.x < half_size.x && p.y < half_size.y) {
+        imageStore(uFlowOut, p, vec4(flow, 0.0, 0.0));
+      }
+    }
+  }
+}
